@@ -88,12 +88,15 @@ include = [
     "/src/dbcloak",
     "/tests",
     "/docs",
+    "/examples",
     "/scripts",
     "/README.md",
     "/LICENSE",
     "/CHANGELOG.md",
     "/SECURITY.md",
     "/CONTRIBUTING.md",
+    "/CODE_OF_CONDUCT.md",
+    "/RELEASING.md",
 ]
 exclude = ["**/__pycache__", "**/*.py[cod]", "**/.DS_Store", "/PLAN.md"]
 

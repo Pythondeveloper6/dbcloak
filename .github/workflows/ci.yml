@@ -35,10 +35,10 @@ jobs:
       - run: uv sync --group dev --frozen
 
       - name: ruff check
-        run: uv run --no-sync ruff check src tests
+        run: uv run --no-sync ruff check src tests examples
 
       - name: ruff format
-        run: uv run --no-sync ruff format --check --diff src tests
+        run: uv run --no-sync ruff format --check --diff src tests examples
 
       - name: mypy
         run: uv run --no-sync mypy src
@@ -67,6 +67,13 @@ jobs:
 
       - name: pytest
         run: uv run --no-sync pytest --cov=dbcloak --cov-report=term-missing
+
+      - name: Smoke-test runnable examples
+        run: |
+          for f in examples/*.py; do
+            echo "Running $f"
+            uv run --no-sync python "$f"
+          done
 
   packaging:
     name: wheel smoke check

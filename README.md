@@ -2,6 +2,9 @@
 
 **Schema-aware, policy-driven, reversible data-masking middleware between Python databases/ORMs and LLMs.**
 
+[![CI](https://github.com/Pythondeveloper6/dbcloak/actions/workflows/ci.yml/badge.svg)](https://github.com/Pythondeveloper6/dbcloak/actions/workflows/ci.yml)
+[![Docs](https://github.com/Pythondeveloper6/dbcloak/actions/workflows/docs.yml/badge.svg)](https://pythondeveloper6.github.io/dbcloak/)
+[![PyPI](https://img.shields.io/pypi/v/dbcloak.svg)](https://pypi.org/project/dbcloak/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Zero Core Dependencies](https://img.shields.io/badge/core%20dependencies-0-brightgreen.svg)](pyproject.toml)
