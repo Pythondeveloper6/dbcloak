@@ -19,6 +19,10 @@ class SchemaDriftError(PolicyError):
     """Raised by policy.validate() / policy.validate_keys() when schema and policy diverge."""
 
 
+class SQLGuardError(PolicyError):
+    """Raised by policy.check_sql() when a SQL query violates the masking policy."""
+
+
 class RowLimitExceeded(DbCloakError):
     """Raised when input data exceeds the configured max_rows limit."""
 

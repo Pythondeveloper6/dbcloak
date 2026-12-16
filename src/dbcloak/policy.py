@@ -134,6 +134,19 @@ class Policy:
     def rules_for(self, source: SourceKey) -> Mapping[str, Any]:
         return self._rules[self.resolve_source(source)]
 
+    def check_sql(
+        self,
+        sql: str,
+        *,
+        dialect: str | None = None,
+        read_only: bool = True,
+        allow_star: bool = False,
+    ) -> None:
+        """Raise SQLGuardError if the statement violates this policy."""
+        from dbcloak.sql_guard import check_sql
+
+        check_sql(self, sql, dialect=dialect, read_only=read_only, allow_star=allow_star)
+
     def fields_for(self, source: SourceKey) -> tuple[list[str], dict[str, list[str]]]:
         """Return (non-dropped top-level fields, {relation: its non-dropped fields}).
 

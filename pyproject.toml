@@ -48,6 +48,7 @@ crypto = ["cryptography>=42.0"]
 django = ["Django>=4.2"]
 sqlalchemy = ["SQLAlchemy>=2.0"]
 pydantic = ["pydantic>=2.0"]
+sql = ["sqlglot>=25.0"]
 
 [project.urls]
 Homepage = "https://github.com/Pythondeveloper6/dbcloak"
@@ -67,6 +68,7 @@ dev = [
     "SQLAlchemy>=2.0",
     "pydantic>=2.7",
     "cryptography>=42.0",
+    "sqlglot>=25.0",
 ]
 docs = [
     "mkdocs-material>=9.5",

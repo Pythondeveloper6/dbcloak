@@ -8,6 +8,7 @@ uv run python examples/02_sqlalchemy_and_joins.py
 uv run python examples/03_masked_history_and_permissions.py
 uv run python examples/04_streaming_and_tool_calls.py
 uv run python examples/05_django_orm.py
+uv run python examples/06_sql_guard_and_mcp_tool.py
 ```
 
 ## 1. Quickstart: Plain Dicts / Raw SQL (`01_quickstart_dicts.py`)
@@ -24,3 +25,6 @@ Demonstrates FastAPI-style `aunmask_stream()` when tokens are split across 3-cha
 
 ## 5. Standalone Django ORM (`05_django_orm.py`)
 Uses `CaptureQueriesContext` to prove that `s.mask(Account.objects.filter(...))` executes **1 SQL query** and never even selects dropped columns (`api_secret`) from the database.
+
+## 6. SQL AST Guard & MCP Agent Tool Loop (`06_sql_guard_and_mcp_tool.py`)
+Demonstrates `policy.check_sql(...)` blocking `SELECT *`, `SELECT ssn AS status`, `HEX(ssn)`, CTE leaks, and `DELETE`, paired with `@s.cloak_tool(...)` running a safe multi-step agent loop with automatic detokenization on entry and masking on return.

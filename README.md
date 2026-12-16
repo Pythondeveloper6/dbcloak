@@ -84,6 +84,7 @@ pip install dbcloak
 Optional extras (only install what you use):
 
 ```bash
+pip install "dbcloak[sql]"         # SQL AST Guard via sqlglot (policy.check_sql)
 pip install "dbcloak[crypto]"      # FernetCipher for encrypted SQLiteVault
 pip install "dbcloak[django]"      # Django ORM adapter
 pip install "dbcloak[sqlalchemy]"  # SQLAlchemy 2.0 adapter
@@ -188,15 +189,42 @@ with masker.session(session_id="conv-77", tenant_id="acme") as s:
 
 ---
 
-## Async Streaming & Safe Agent Tool Calls
+## Safe Text-to-SQL & MCP Database Agents
+
+Block LLM SQL exfiltration (`SELECT *`, `SELECT ssn AS status`, `HEX(ssn)`, CTE leaks, `DELETE`) **before execution** with `policy.check_sql()`, and wrap sync or async agent tools in one line with `@s.cloak_tool()`:
 
 ```python
-# 1. FastAPI-ready async stream unmasking (handles split tokens across any chunk size)
-async for chunk in s.aunmask_stream(llm_async_chunks):
-    yield chunk
+# 1. SQL AST Guard (install `dbcloak[sql]`)
+policy.check_sql("SELECT id, email, plan FROM users", dialect="postgres")        # OK
+policy.check_sql("SELECT HEX(ssn) AS status FROM users", dialect="postgres")     # Raises SQLGuardError!
+policy.check_sql("WITH c AS (SELECT ssn AS x FROM users) SELECT x FROM c")       # Raises SQLGuardError!
 
-# 2. Namespace-scoped tool-call detokenization (blocks cross-namespace prompt injection)
-real_args = s.unmask_args(tool_args, allow={"user_id": "user"})
+# 2. 1-line MCP / Agent tool wrapper (auto-unmasks args on entry, auto-masks rows on return)
+with masker.session() as s:
+
+    @s.cloak_tool(source="orders", allow={"user_id": "user"}, max_rows=100)
+    async def get_user_orders(user_id: int) -> list[dict]:
+        # Receives real int `42` (never the token string); blocks wrong-namespace tokens!
+        return await db.fetch_orders(user_id=user_id)
+
+    masked_orders = await get_user_orders(user_id="[[user-k7q2-1]]")
+```
+
+---
+
+## FastAPI Async Streaming & Structured Audit Hooks
+
+```python
+def log_audit(event):
+    # Structured metadata only — never contains raw sensitive values!
+    logger.info("dbcloak", extra={"source": event.source, "rows": event.row_count, "actor": event.actor_id})
+
+masker = Masker(policy, on_event=log_audit)
+
+with masker.session(actor_id="staff-7") as s:
+    # Handles tokens split across 1-character chunks without buffering unboundedly
+    async for chunk in s.aunmask_stream(llm_async_chunks):
+        yield chunk
 ```
 
 ---
@@ -211,6 +239,7 @@ uv run python examples/02_sqlalchemy_and_joins.py
 uv run python examples/03_masked_history_and_permissions.py
 uv run python examples/04_streaming_and_tool_calls.py
 uv run python examples/05_django_orm.py
+uv run python examples/06_sql_guard_and_mcp_tool.py
 ```
 
 ---

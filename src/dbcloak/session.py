@@ -18,7 +18,7 @@ from itertools import islice
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
-from dbcloak import formatters
+from dbcloak import formatters, tools
 from dbcloak.exceptions import (
     AdapterError,
     ExtractionError,
@@ -666,6 +666,25 @@ class MaskSession:
             return out
         finally:
             self._emit_reversal("unmask_args", resolved, denied)
+
+    def cloak_tool(
+        self,
+        *,
+        source: SourceKey | None = None,
+        allow: Mapping[str, str] | None = None,
+        max_rows: int = _DEFAULT_MAX_ROWS,
+        output: tools.ToolOutput = "dicts",
+        can_unmask: CanUnmaskCallback | None = None,
+    ) -> tools.ToolDecorator:
+        """Decorator for agent/MCP tools: see :func:`dbcloak.tools.cloak_tool`."""
+        return tools.cloak_tool(
+            self,
+            source=source,
+            allow=allow,
+            max_rows=max_rows,
+            output=output,
+            can_unmask=can_unmask,
+        )
 
     # -- prompting ---------------------------------------------------------------------------
 
