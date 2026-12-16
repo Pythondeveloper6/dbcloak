@@ -73,4 +73,5 @@ nav:
   - Getting Started: getting-started.md
   - ORM & Raw SQL Adapters: adapters.md
   - Masked History & Vaults: vaults.md
+  - Examples: examples.md
   - Threat Model: threat-model.md

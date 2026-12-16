@@ -1,0 +1,26 @@
+# Examples
+
+Every example in [`examples/`](https://github.com/Pythondeveloper6/dbcloak/tree/main/examples) runs locally in seconds with **zero API keys**:
+
+```bash
+uv run python examples/01_quickstart_dicts.py
+uv run python examples/02_sqlalchemy_and_joins.py
+uv run python examples/03_masked_history_and_permissions.py
+uv run python examples/04_streaming_and_tool_calls.py
+uv run python examples/05_django_orm.py
+```
+
+## 1. Quickstart: Plain Dicts / Raw SQL (`01_quickstart_dicts.py`)
+Demonstrates fail-closed masking (`unmapped="error"`), regex scrubbing in `notes`, `leak_guard=True`, `policy.validate_rows()`, `s.preview()`, `s.prompt_hint()`, and round-trip `s.unmask()`.
+
+## 2. SQLAlchemy 2.0 & Cross-Table Joins (`02_sqlalchemy_and_joins.py`)
+Keys a `Policy` directly by SQLAlchemy `User` and `Order` models, validates schema drift with `policy.validate(User, Order)`, and shares the `"user"` token namespace so `orders.user_id` matches `users.id` across tables.
+
+## 3. Encrypted Chat History & RBAC Unmask-on-Read (`03_masked_history_and_permissions.py`)
+Uses `SQLiteVault` + `FernetCipher` to store LLM replies **still tokenized** in `chat_history` (safe to replay on Turn 2), then unmasks only at render time with `can_unmask` so a doctor sees full contact details while front-desk staff see `[RESTRICTED]`.
+
+## 4. Async Streaming & Safe Agent Tool Calls (`04_streaming_and_tool_calls.py`)
+Demonstrates FastAPI-style `aunmask_stream()` when tokens are split across 3-character chunks, plus `unmask_args(args, allow={"user_id": "user"})` blocking a prompt-injected order token from being smuggled into a `user_id` parameter.
+
+## 5. Standalone Django ORM (`05_django_orm.py`)
+Uses `CaptureQueriesContext` to prove that `s.mask(Account.objects.filter(...))` executes **1 SQL query** and never even selects dropped columns (`api_secret`) from the database.

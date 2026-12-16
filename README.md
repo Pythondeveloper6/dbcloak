@@ -10,15 +10,52 @@
 
 ---
 
-## See It in 10 Seconds
+## Without `dbcloak` vs. With `dbcloak`
 
-| In your database | Sent to the LLM | Returned to authorized user |
-| --- | --- | --- |
-| `id`: `42` | `[[user-k7q2-1]]` | `42` |
-| `email`: `ada@example.com` | `[[email-k7q2-1]]` | `ada@example.com` |
-| `api_secret`: `sk_live_...` | *(never selected / dropped)* | *(never sent)* |
-| `amount_due`: `4200` | `4200` | `4200` |
-| `due_date`: `2026-05-01` | `2026-05-01` | `2026-05-01` |
+### Without `dbcloak` (what actually leaves your server)
+
+```json
+[
+  {
+    "id": 101,
+    "email": "ada.lovelace@example.com",
+    "full_name": "Ada Lovelace",
+    "national_id": "999-00-1234",
+    "due_date": "2026-05-01",
+    "amount_due": 4200,
+    "notes": "Follow up with ada.lovelace@example.com before Friday."
+  }
+]
+```
+> Raw PII, national IDs, and embedded emails in free text all go straight to the LLM provider, prompt logs, and stored chat history.
+
+### With `dbcloak` (what the LLM sees vs. what your user sees)
+
+**1. Sent to the LLM** (`national_id` dropped; on Django QuerySets it is never even selected in SQL):
+```json
+[
+  {
+    "id": "[[customer-9jpb-1]]",
+    "email": "[[email-9jpb-1]]",
+    "full_name": "[[person-9jpb-1]]",
+    "due_date": "2026-05-01",
+    "amount_due": 4200,
+    "notes": "Follow up with [[pii_email-9jpb-1]] before Friday."
+  }
+]
+```
+
+**2. LLM replies using tokens** *(store this tokenized reply in `chat_history` & replay it safely on Turn 2)*:
+```text
+Top priority follow-up: contact [[person-9jpb-1]] ([[email-9jpb-1]]) regarding
+their overdue invoice due on 2026-05-01 ($4,200).
+```
+
+**3. Returned to your authorized user** via `s.unmask(reply)`:
+```text
+Top priority follow-up: contact Ada Lovelace (ada.lovelace@example.com) regarding
+their overdue invoice due on 2026-05-01 ($4,200).
+```
 
 ---
 
@@ -199,6 +236,35 @@ See the full [Threat Model](docs/threat-model.md) and [Documentation](https://py
 
 ---
 
+## Contributing
+
+Contributions are welcome — bug reports, docs fixes, new ORM adapters, and pull requests alike. Start with [CONTRIBUTING.md](CONTRIBUTING.md), and please report security vulnerabilities privately via [SECURITY.md](SECURITY.md).
+
+```bash
+uv sync --group dev
+uv run pytest --cov=dbcloak
+uv run ruff check src tests examples
+uv run mypy src
+uv run --only-group docs mkdocs serve
+```
+
+---
+
+## ❤️ Support This Project
+
+If this project helps you or your team, consider supporting its continued development through [GitHub Sponsors](https://github.com/sponsors/Pythondeveloper6).
+
+Your sponsorship helps support:
+
+- Ongoing maintenance and improvements.
+- New features and ORM/vault integrations.
+- Documentation and examples.
+- Long-term project sustainability.
+
+Sponsorship is entirely optional. Thank you for supporting independent open-source development!
+
+---
+
 ## License
 
-MIT — Copyright (c) 2026 Mahmoud Ahmed.
+`dbcloak` is available under the [MIT license](LICENSE). Copyright &copy; 2026 Mahmoud Ahmed.
