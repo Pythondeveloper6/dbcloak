@@ -1,0 +1,204 @@
+# dbcloak
+
+**Schema-aware, policy-driven, reversible data-masking middleware between Python databases/ORMs and LLMs.**
+
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Zero Core Dependencies](https://img.shields.io/badge/core%20dependencies-0-brightgreen.svg)](pyproject.toml)
+
+`dbcloak` sits between your database/ORM (Django ORM, SQLAlchemy, raw SQL / DB-API, Pydantic, or plain dicts) and any LLM SDK (OpenAI, Anthropic, Gemini, LiteLLM, LangChain, MCP). It replaces sensitive columns with session-scoped, reversible tokens before data leaves your app—and restores them safely on the way back.
+
+---
+
+## See It in 10 Seconds
+
+| In your database | Sent to the LLM | Returned to authorized user |
+| --- | --- | --- |
+| `id`: `42` | `[[user-k7q2-1]]` | `42` |
+| `email`: `ada@example.com` | `[[email-k7q2-1]]` | `ada@example.com` |
+| `api_secret`: `sk_live_...` | *(never selected / dropped)* | *(never sent)* |
+| `amount_due`: `4200` | `4200` | `4200` |
+| `due_date`: `2026-05-01` | `2026-05-01` | `2026-05-01` |
+
+---
+
+## Why `dbcloak`?
+
+Most LLM privacy tools scan **unstructured text** with heavy NLP/NER models. When your data comes from a database, you already have a schema:
+
+- **Policy-driven extraction (zero wasted reads):** On Django QuerySets, dropped columns like `password` or encrypted secrets are **never even selected in SQL** (`SELECT id, email, tier ... LIMIT 101`). Zero N+1 lazy loads.
+- **Fail-closed schema drift guard (`unmapped="error"`):** Run `policy.validate(User, Order)` (or `policy.validate_keys(...)` for raw SQL) in pytest/CI. If a teammate adds a `tax_id` column in a migration and forgets to classify it, **CI fails before it ever reaches production**.
+- **Cross-table referential integrity:** Shared token namespaces (`users.id` ↔ `orders.user_id`) map `42` to the exact same token across tables so joins stay intact.
+- **Safe stored chat history & RBAC unmask-on-read:** Store the LLM's reply **still tokenized** in `chat_history` (backed by an encrypted `SQLiteVault`), replay tokenized history on Turn 2, and unmask only at render time with `can_unmask=lambda ns, meta: ...`.
+- **Stream-safe & agent-safe:** One bounded linear-time parser powers `unmask()`, `unmask_stream()`, and async `aunmask_stream()` (handles tokens split across 1-char chunks). Namespace-scoped `unmask_args(args, allow=...)` blocks prompt-injected tool calls.
+- **Zero core dependencies:** Pure Python (`>=3.11`), instant install, LLM-agnostic and ORM-agnostic.
+
+---
+
+## Installation
+
+```bash
+pip install dbcloak
+```
+
+Optional extras (only install what you use):
+
+```bash
+pip install "dbcloak[crypto]"      # FernetCipher for encrypted SQLiteVault
+pip install "dbcloak[django]"      # Django ORM adapter
+pip install "dbcloak[sqlalchemy]"  # SQLAlchemy 2.0 adapter
+pip install "dbcloak[pydantic]"    # Pydantic v2 adapter
+```
+
+---
+
+## Quickstart (Works on Plain Dicts, Raw SQL, or ORMs)
+
+```python
+from dbcloak import Masker, Policy, transforms as t
+
+policy = Policy(
+    {
+        "customers": {
+            "id": t.token("customer"),        # Echo-only: reversible token
+            "email": t.token("email"),        # Echo-only: reversible token
+            "full_name": t.token("person"),   # Echo-only: reversible token
+            "national_id": t.drop(),          # Never-send: dropped completely
+            "due_date": t.keep(),             # Reason-over: kept real
+            "amount_due": t.keep(),           # Reason-over: kept real
+            "notes": t.scrub_text(),          # Regex scrubs embedded PII in free text
+        }
+    },
+    unmapped="error",                         # Fail closed on any unclassified column
+)
+
+masker = Masker(policy, leak_guard=True)
+
+with masker.session() as s:
+    batch = s.mask(rows, source="customers", max_rows=200)
+
+    # Send safe payload + auto-generated placeholder instructions to any LLM
+    prompt = f"{s.prompt_hint()}\n\n{batch.to_markdown()}"
+    llm_reply = call_any_llm(prompt)
+
+    # Restore tokens for an authorized reader
+    final_answer = s.unmask(llm_reply)
+```
+
+---
+
+## Drop-In ORM Integration
+
+Key your `Policy` directly by your **Django** or **SQLAlchemy** model classes—no query rewrites required:
+
+```python
+policy = Policy(
+    {
+        User: {
+            "id": t.token("user"),
+            "email": t.token("email"),
+            "password": t.drop(),             # Never selected from SQL!
+            "plan": t.keep(),
+        },
+        Order: {
+            "id": t.token("order"),
+            "user_id": t.token("user"),       # Same namespace -> joins preserved
+            "total_usd": t.keep(),
+            "status": t.keep(),
+        },
+    },
+    unmapped="error",
+)
+
+# Add this to pytest / CI to catch schema drift on future migrations:
+policy.validate(User, Order)
+
+with masker.session() as s:
+    users = s.mask(User.objects.filter(is_active=True), max_rows=200)
+    orders = s.mask(db.scalars(select(Order)).all(), max_rows=500)
+```
+
+---
+
+## Encrypted Chat History + Permission-Aware Unmask on Read
+
+Don't turn encrypted DB columns into plaintext chat logs. Keep LLM replies **tokenized** in storage, replay the tokenized text on Turn 2, and unmask only when an authorized user reads it:
+
+```python
+from cryptography.fernet import Fernet
+from dbcloak import FernetCipher, Masker, SQLiteVault
+
+vault = SQLiteVault("conversation_vault.db", cipher=FernetCipher(Fernet.generate_key()))
+masker = Masker(policy, vault=vault)
+
+# Turn 1: store `llm_reply` STILL TOKENIZED in your chat_history table
+with masker.session(session_id="conv-77", tenant_id="acme") as s:
+    batch = s.mask(rows, source="customers")
+    llm_reply = call_any_llm(batch.to_markdown())
+    save_chat_history("conv-77", llm_reply)
+
+# Later: unmask at render time with RBAC
+with masker.session(session_id="conv-77", tenant_id="acme") as s:
+    rendered = s.unmask(
+        load_chat_history("conv-77"),
+        can_unmask=lambda ns, _meta: current_user.can_view(ns),
+        denied_placeholder="[RESTRICTED]",
+    )
+```
+
+---
+
+## Async Streaming & Safe Agent Tool Calls
+
+```python
+# 1. FastAPI-ready async stream unmasking (handles split tokens across any chunk size)
+async for chunk in s.aunmask_stream(llm_async_chunks):
+    yield chunk
+
+# 2. Namespace-scoped tool-call detokenization (blocks cross-namespace prompt injection)
+real_args = s.unmask_args(tool_args, allow={"user_id": "user"})
+```
+
+---
+
+## Runnable Examples (No API Key Needed)
+
+Clone the repo and run any example locally in seconds:
+
+```bash
+uv run python examples/01_quickstart_dicts.py
+uv run python examples/02_sqlalchemy_and_joins.py
+uv run python examples/03_masked_history_and_permissions.py
+uv run python examples/04_streaming_and_tool_calls.py
+uv run python examples/05_django_orm.py
+```
+
+---
+
+## `dbcloak` vs. Alternatives
+
+| Capability | `dbcloak` | Unstructured NER (Presidio, etc.) | DIY Regex / Dict Script |
+| --- | :---: | :---: | :---: |
+| Zero heavy ML dependencies | Yes | No (spaCy / models) | Yes |
+| Policy-driven ORM extraction (no reading dropped fields) | Yes | No | Rarely |
+| Fail-closed CI schema-drift check | Yes | No | Rarely |
+| Cross-table shared token namespaces | Yes | No | Hard to maintain |
+| Stream-safe `unmask_stream` / `aunmask_stream` | Yes | Partial | Bug-prone |
+| Encrypted durable vault + `can_unmask` RBAC | Yes | No | Custom build |
+| Best for unstructured PDFs with no schema | No | **Yes** | No |
+
+---
+
+## Threat Model & Honest Boundaries
+
+`dbcloak` provides **pseudonymization, a fail-closed PII boundary, and auditability**. Be clear about what it does *and does not* do:
+- **Does:** Keep classified echo-only fields out of prompts, logs, and stored chat history; prevent dropped ORM fields from being read/decrypted; catch unclassified columns in CI; block cross-namespace tool-call token smuggling; emit structured `AuditEvent` records without raw PII.
+- **Does not:** Make data legally anonymous on its own (quasi-identifiers like `zip + birth_date + job_title` can still re-identify); hide a person's name if the user explicitly typed it in their prompt; detect SQL column aliasing like `SELECT ssn AS status`.
+
+See the full [Threat Model](docs/threat-model.md) and [Documentation](https://pythondeveloper6.github.io/dbcloak/).
+
+---
+
+## License
+
+MIT — Copyright (c) 2026 Mahmoud Ahmed.

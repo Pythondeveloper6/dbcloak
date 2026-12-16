@@ -1,0 +1,76 @@
+site_name: dbcloak
+site_description: Schema-aware, policy-driven, reversible data-masking middleware between Python databases/ORMs and LLMs.
+site_author: Mahmoud Ahmed
+site_url: https://pythondeveloper6.github.io/dbcloak/
+repo_url: https://github.com/Pythondeveloper6/dbcloak
+repo_name: Pythondeveloper6/dbcloak
+edit_uri: edit/main/docs/
+copyright: Copyright &copy; 2026 Mahmoud Ahmed &middot; MIT license
+
+strict: true
+
+theme:
+  name: material
+  icon:
+    repo: fontawesome/brands/github
+  font:
+    text: Inter
+    code: JetBrains Mono
+  palette:
+    - media: "(prefers-color-scheme)"
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/weather-night
+        name: Follow the system
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tabs.link
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/Pythondeveloper6/dbcloak
+    - icon: fontawesome/brands/python
+      link: https://pypi.org/project/dbcloak/
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home: index.md
+  - Getting Started: getting-started.md
+  - ORM & Raw SQL Adapters: adapters.md
+  - Masked History & Vaults: vaults.md
+  - Threat Model: threat-model.md

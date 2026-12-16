@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+*.whl
+
+# Environments
+.venv/
+venv/
+ENV/
+
+# Testing & tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# Docs build
+site/
+
+# OS & editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Local planning notes
+PLAN.md
+TODO.md

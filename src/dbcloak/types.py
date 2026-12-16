@@ -1,0 +1,121 @@
+"""Shared protocols, types, and immutable data structures for dbcloak."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol, runtime_checkable
+
+SourceKey = Hashable
+UnmappedBehavior = Literal["error", "drop"]
+FieldClass = Literal["echo_only", "reason_over", "never_send", "nested", "scrubbed"]
+AuditEventType = Literal["mask", "unmask", "unmask_args"]
+
+
+@dataclass(frozen=True, slots=True)
+class TokenRecord:
+    """Stored bidirectional mapping record inside a vault."""
+
+    token: str
+    namespace: str
+    raw_value: Any
+    value_type: str
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+CanUnmaskCallback = Callable[[str, Mapping[str, Any]], bool]
+
+
+@dataclass(frozen=True, slots=True)
+class AuditEvent:
+    """Structured audit record emitted by Masker without any raw sensitive values."""
+
+    event_type: AuditEventType
+    session_id: str
+    tenant_id: str | None
+    actor_id: str | None
+    source: str | None = None
+    row_count: int = 0
+    field_classes: Mapping[str, str] = field(default_factory=dict)
+    dropped_fields: tuple[str, ...] = ()
+    leak_guard_hits: int = 0
+    denied_tokens: int = 0
+    subject_tokens: tuple[str, ...] = ()
+
+
+AuditHook = Callable[[AuditEvent], None]
+
+
+@runtime_checkable
+class Cipher(Protocol):
+    """AEAD / envelope-encryption interface for durable encrypted vaults."""
+
+    def encrypt(self, plaintext: bytes, *, associated_data: bytes = b"") -> bytes: ...
+
+    def decrypt(self, ciphertext: bytes, *, associated_data: bytes = b"") -> bytes: ...
+
+
+@runtime_checkable
+class Vault(Protocol):
+    """Session- and tenant-scoped bidirectional token mapping store."""
+
+    def get_or_create_nonce(
+        self,
+        *,
+        session_id: str,
+        tenant_id: str | None,
+        nonce_factory: Callable[[], str],
+    ) -> str: ...
+
+    def get_or_create_token(
+        self,
+        *,
+        session_id: str,
+        tenant_id: str | None,
+        namespace: str,
+        canonical_key: str,
+        raw_value: Any,
+        value_type: str,
+        token_factory: Callable[[], str],
+        metadata: Mapping[str, Any] | None = None,
+    ) -> str: ...
+
+    def resolve_token(
+        self,
+        *,
+        session_id: str,
+        tenant_id: str | None,
+        token: str,
+    ) -> TokenRecord | None: ...
+
+    def list_records(
+        self,
+        *,
+        session_id: str,
+        tenant_id: str | None,
+    ) -> list[TokenRecord]: ...
+
+    def clear_session(
+        self,
+        *,
+        session_id: str,
+        tenant_id: str | None,
+    ) -> None: ...
+
+
+@runtime_checkable
+class SourceAdapter(Protocol):
+    """Policy-driven adapter protocol for extracting rows from ORMs, cursors, or mappings."""
+
+    def can_handle(self, data: Any) -> bool: ...
+
+    def source(self, data: Any) -> SourceKey | None: ...
+
+    def rows(
+        self,
+        data: Any,
+        fields: Sequence[str] | None,
+        limit: int,
+        *,
+        nested_fields: Mapping[str, Sequence[str]] | None = None,
+    ) -> Iterator[Mapping[str, Any]]: ...

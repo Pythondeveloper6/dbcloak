@@ -1,0 +1,135 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dbcloak"
+dynamic = ["version"]
+description = "Schema-aware, policy-driven, reversible data-masking middleware between Python databases/ORMs and LLMs."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Mahmoud Ahmed", email = "pythondeveloper6@gmail.com" }]
+maintainers = [{ name = "Mahmoud Ahmed", email = "pythondeveloper6@gmail.com" }]
+keywords = [
+    "llm",
+    "ai",
+    "pii",
+    "privacy",
+    "masking",
+    "pseudonymization",
+    "tokenization",
+    "database",
+    "django",
+    "sqlalchemy",
+    "security",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Natural Language :: English",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Database",
+    "Topic :: Security",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+crypto = ["cryptography>=42.0"]
+django = ["Django>=4.2"]
+sqlalchemy = ["SQLAlchemy>=2.0"]
+pydantic = ["pydantic>=2.0"]
+
+[project.urls]
+Homepage = "https://github.com/Pythondeveloper6/dbcloak"
+Documentation = "https://pythondeveloper6.github.io/dbcloak/"
+Source = "https://github.com/Pythondeveloper6/dbcloak"
+Issues = "https://github.com/Pythondeveloper6/dbcloak/issues"
+Changelog = "https://github.com/Pythondeveloper6/dbcloak/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=6.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "Django>=5.1",
+    "SQLAlchemy>=2.0",
+    "pydantic>=2.7",
+    "cryptography>=42.0",
+]
+docs = [
+    "mkdocs-material>=9.5",
+]
+release = [
+    "build>=1.2",
+    "twine>=6.0",
+]
+
+[tool.hatch.version]
+path = "src/dbcloak/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dbcloak"]
+exclude = ["**/__pycache__", "**/*.py[cod]", "**/.DS_Store"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/dbcloak",
+    "/tests",
+    "/docs",
+    "/scripts",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+    "/SECURITY.md",
+    "/CONTRIBUTING.md",
+]
+exclude = ["**/__pycache__", "**/*.py[cod]", "**/.DS_Store", "/PLAN.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "--strict-markers -q"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+packages = ["dbcloak"]
+mypy_path = "src"
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "I", "UP", "B", "C4", "RUF",
+    "S102", "S103", "S104", "S108", "S113", "S201", "S202", "S301", "S302", "S303", "S304",
+    "S305", "S306", "S307", "S308", "S312", "S313", "S314", "S315", "S316", "S317", "S318",
+    "S319", "S321", "S324", "S501", "S502", "S503", "S504", "S505", "S506", "S507", "S508",
+    "S509", "S601", "S602", "S604", "S605", "S609", "S610", "S611", "S612", "S701", "S702",
+    "S704",
+]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["dbcloak"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S"]
+"scripts/**/*.py" = ["S"]
