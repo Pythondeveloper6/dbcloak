@@ -16,7 +16,7 @@ from collections.abc import (
 )
 from itertools import islice
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any
 
 from dbcloak import formatters, tools
 from dbcloak.exceptions import (
@@ -153,7 +153,7 @@ class MaskSession:
         self._nonce: str | None = None
         self._next_seq: dict[str, int] = {}
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> MaskSession:
         return self
 
     def __exit__(
