@@ -668,12 +668,15 @@ class MaskSession:
         unknown: list[str],
         *,
         blocked: bool = False,
-    ) -> Resolver:
+        lookup: Callable[[str], TokenRecord | None] | None = None,
+        convert: Callable[[Any], Any] = str,
+    ) -> Callable[[str, str], Any]:
+        find = lookup or self._lookup
         if unresolved not in ("keep", "placeholder", "raise"):
             raise ValueError("unresolved must be 'keep', 'placeholder' or 'raise'")
 
-        def resolve(token: str, namespace: str) -> str | None:
-            record = self._lookup(token)
+        def resolve(token: str, namespace: str) -> Any:
+            record = find(token)
             if record is None:
                 unknown.append(token)
                 if unresolved == "raise":
@@ -685,9 +688,31 @@ class MaskSession:
                 denied.append(token)
                 return denied_placeholder
             resolved[token] = None
-            return str(record.raw_value)
+            return convert(record.raw_value)
 
         return resolve
+
+    def _cached_lookup(self) -> Callable[[str], TokenRecord | None]:
+        """A lookup that asks the vault once per unique token, misses included."""
+        cache: dict[str, TokenRecord | None] = {}
+
+        def lookup(token: str) -> TokenRecord | None:
+            if token not in cache:
+                cache[token] = self._lookup(token)
+            return cache[token]
+
+        return lookup
+
+    @staticmethod
+    def _parse(text: str, resolver: Resolver, blocker: Resolver, block_urls: bool) -> str:
+        out: list[str] = []
+        pos = 0
+        for start, end in url_spans(text) if block_urls else ():
+            out.append(parse_text(text[pos:start], resolver))
+            out.append(parse_text(text[start:end], blocker))
+            pos = end
+        out.append(parse_text(text[pos:], resolver))
+        return "".join(out)
 
     def _emit_reversal(
         self,
@@ -746,17 +771,100 @@ class MaskSession:
                 text, repaired = repair_near_miss_tokens(
                     text, lambda token, _: token if self._lookup(token) else None
                 )
-            out: list[str] = []
-            pos = 0
-            blocker = self._resolver(*state, blocked=True)
-            for start, end in url_spans(text) if block_urls else ():
-                out.append(parse_text(text[pos:start], resolver))
-                out.append(parse_text(text[start:end], blocker))
-                pos = end
-            out.append(parse_text(text[pos:], resolver))
-            return "".join(out)
+            return self._parse(text, resolver, self._resolver(*state, blocked=True), block_urls)
         finally:
             self._emit_reversal("unmask", resolved, denied, unknown, repaired)
+
+    def unmask_many(
+        self,
+        texts: Sequence[str],
+        *,
+        can_unmask: CanUnmaskCallback | None = None,
+        denied_placeholder: str | None = None,
+        unresolved: UnresolvedBehavior = "keep",
+        unresolved_placeholder: str = "[UNRESOLVED]",
+        block_urls: bool = False,
+    ) -> list[str]:
+        """:meth:`unmask` over several texts, with one vault lookup per unique token.
+
+        Emits a single audit event for the whole batch.
+        """
+        if isinstance(texts, str):
+            raise TypeError("texts must be a sequence of strings; use unmask() for one string")
+        resolved: dict[str, None] = {}
+        denied: list[str] = []
+        unknown: list[str] = []
+        state = (
+            can_unmask,
+            denied_placeholder,
+            unresolved,
+            unresolved_placeholder,
+            resolved,
+            denied,
+            unknown,
+        )
+        lookup = self._cached_lookup()
+        resolver = self._resolver(*state, lookup=lookup)
+        blocker = self._resolver(*state, lookup=lookup, blocked=True)
+        try:
+            return [self._parse(text, resolver, blocker, block_urls) for text in texts]
+        finally:
+            self._emit_reversal("unmask", resolved, denied, unknown)
+
+    def unmask_data(
+        self,
+        obj: Any,
+        *,
+        can_unmask: CanUnmaskCallback | None = None,
+        denied_placeholder: str | None = None,
+        unresolved: UnresolvedBehavior = "keep",
+        unresolved_placeholder: str = "[UNRESOLVED]",
+    ) -> Any:
+        """Restore tokens in the string values of nested mappings, lists and tuples.
+
+        A value that is exactly one token is restored with its original type; tokens inside
+        longer text are restored as text. Mapping keys are left as they are, mappings come back
+        as dicts, and ``obj`` is not modified.
+        """
+        resolved: dict[str, None] = {}
+        denied: list[str] = []
+        unknown: list[str] = []
+        state = (
+            can_unmask,
+            denied_placeholder,
+            unresolved,
+            unresolved_placeholder,
+            resolved,
+            denied,
+            unknown,
+        )
+        lookup = self._cached_lookup()
+        resolver = self._resolver(*state, lookup=lookup)
+        typed = self._resolver(*state, lookup=lookup, convert=lambda raw: raw)
+
+        def walk(value: Any, depth: int) -> Any:
+            if depth > _MAX_DEPTH:
+                raise TokenResolutionError("value is nested too deeply to unmask")
+            if isinstance(value, str):
+                whole = TOKEN_RE.fullmatch(value)
+                if whole is None:
+                    return parse_text(value, resolver)
+                restored = typed(value, whole[1])
+                return value if restored is None else restored
+            if isinstance(value, Mapping):
+                return {k: walk(v, depth + 1) for k, v in value.items()}
+            if isinstance(value, list):
+                return [walk(v, depth + 1) for v in value]
+            if isinstance(value, tuple):
+                items = [walk(v, depth + 1) for v in value]
+                make = getattr(value, "_make", tuple)  # keeps namedtuples as namedtuples
+                return make(items)
+            return value
+
+        try:
+            return walk(obj, 0)
+        finally:
+            self._emit_reversal("unmask", resolved, denied, unknown)
 
     def unmask_stream(
         self,

@@ -1,5 +1,6 @@
 """Built-in source adapters in dispatch order."""
 
+from dbcloak.adapters.dataframe import DataFrameAdapter
 from dbcloak.adapters.dbapi import DBAPIAdapter
 from dbcloak.adapters.django import DjangoAdapter
 from dbcloak.adapters.mapping import MappingAdapter
@@ -9,6 +10,7 @@ from dbcloak.types import SourceAdapter
 
 __all__ = [
     "DBAPIAdapter",
+    "DataFrameAdapter",
     "DataclassAdapter",
     "DjangoAdapter",
     "MappingAdapter",
@@ -25,5 +27,6 @@ def default_adapters() -> list[SourceAdapter]:
         DBAPIAdapter(),
         PydanticAdapter(),
         DataclassAdapter(),
+        DataFrameAdapter(),
         MappingAdapter(),
     ]

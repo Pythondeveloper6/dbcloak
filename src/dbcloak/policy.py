@@ -62,6 +62,17 @@ def _copy_rules(rules: Mapping[str, Any], where: str) -> dict[str, Any]:
     return out
 
 
+def _merge_rules(base: Mapping[str, Any], over: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for key, rule in over.items():
+        current = out.get(key)
+        if isinstance(rule, Mapping) and isinstance(current, dict):
+            out[key] = _merge_rules(current, rule)
+        else:
+            out[key] = rule
+    return out
+
+
 def _serial_name(source: SourceKey) -> str:
     """String a source key is serialized as: its table name when it has one."""
     if isinstance(source, str):
@@ -185,6 +196,25 @@ class Policy:
         }
         for fields in self._rules.values():
             self._check_nested_targets(fields)
+
+    def override(
+        self,
+        rules: Mapping[SourceKey, Mapping[str, Any]],
+        *,
+        unmapped: UnmappedBehavior | None = None,
+    ) -> Policy:
+        """Return a new policy with ``rules`` merged on top of this one.
+
+        JSON key rules (dicts) are merged recursively; any other rule replaces the existing one.
+        This policy is not modified.
+        """
+        merged: dict[SourceKey, Mapping[str, Any]] = dict(self._rules)
+        for source, fields in rules.items():
+            key = source
+            if source in self._rules or any(_aliases(source) & _aliases(k) for k in self._rules):
+                key = self.resolve_source(source)
+            merged[key] = _merge_rules(merged.get(key, {}), fields)
+        return type(self)(merged, unmapped=unmapped if unmapped is not None else self.unmapped)
 
     def _check_nested_targets(self, rules: Mapping[str, Any]) -> None:
         for rule in rules.values():

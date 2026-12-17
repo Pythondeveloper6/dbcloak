@@ -13,6 +13,8 @@ All notable changes to `dbcloak` are documented in this file.
 - **DB-metadata policy checks & Policy-as-Data:** `policy.validate_database(engine, tables)` (including SQL Server Always Encrypted `sys.columns` inspection), `Policy.scaffold()`, `to_dict()` / `from_dict()` / `to_json()` / `from_json()`, `policy.report()`, and `policy.fingerprint()`.
 - **Token-fidelity test harness:** `fidelity_check()` & `FidelityReport` in `dbcloak.testing`.
 - **Centralized agent-loop helpers & error sanitization:** `masker.register_tool()`, `session.unmask_tool_call()`, `session.mask_tool_result()`, and `cloak_tool(..., sanitize_errors=True)` (`SanitizedToolError`, OWASP LLM02).
+- **Typed structured & batch unmasking:** `session.unmask_data()` (preserves original types in nested dicts/lists) and `session.unmask_many()` (at most one vault lookup per unique token).
+- **Vault lifecycle & DataFrame support:** transactional `vault.purge(older_than=...)` and `vault.rewrap(new_cipher)` key rotation on `SQLAlchemyVault` & `DBAPIVault`, `Policy.override()` for multi-role inheritance, and zero-dependency duck-typed `DataFrameAdapter` (Pandas & Polars).
 
 ## [0.1.0] - 2026-12-16
 

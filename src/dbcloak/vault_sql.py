@@ -10,10 +10,13 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager
+from datetime import timedelta
+from threading import RLock
 from typing import Any, Literal, Protocol, TypeVar
 
 from dbcloak.exceptions import VaultError
@@ -32,6 +35,7 @@ __all__ = ["DBAPIVault", "SQLAlchemyVault"]
 
 _T = TypeVar("_T")
 _MAX_CONFLICT_ATTEMPTS = 10
+_AAD_VERSION = "1:"
 
 
 class _Conflict(Exception):
@@ -57,6 +61,8 @@ class _Tx(Protocol):
 
     def delete(self, table: str, where: Mapping[str, Any]) -> None: ...
 
+    def update(self, table: str, column: str, value: str, where: Mapping[str, Any]) -> None: ...
+
 
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
@@ -66,6 +72,15 @@ def _scope(tenant: str, session: str) -> dict[str, str]:
     return {"tenant": _digest(tenant), "session": _digest(session)}
 
 
+def _record_aad(tenant_hash: str, session_hash: str, kind: str, token: str = "") -> bytes:
+    return _aad(_AAD_VERSION, tenant_hash, session_hash, kind, token)
+
+
+def _seal(cipher: Cipher, plaintext: bytes, associated_data: bytes) -> str:
+    ciphertext = cipher.encrypt(plaintext, associated_data=associated_data)
+    return _AAD_VERSION + base64.b64encode(ciphertext).decode("ascii")
+
+
 class _SQLVault:
     def __init__(self, cipher: Cipher | None, allow_plaintext: bool) -> None:
         if cipher is None and not allow_plaintext:
@@ -73,43 +88,45 @@ class _SQLVault:
                 f"{type(self).__name__} needs a cipher; pass allow_plaintext=True to store raw "
                 "values unencrypted (local development only)"
             )
+        self._lock = RLock()
         self._cipher: Cipher = cipher if cipher is not None else _PlaintextCipher()
 
     def _transaction(self) -> AbstractContextManager[_Tx]:
         raise NotImplementedError
 
     def _run(self, operation: Callable[[_Tx], _T]) -> _T:
-        for _ in range(_MAX_CONFLICT_ATTEMPTS):
-            try:
-                with self._transaction() as tx:
-                    return operation(tx)
-            except _Conflict:
-                continue
+        with self._lock:
+            for _ in range(_MAX_CONFLICT_ATTEMPTS):
+                try:
+                    with self._transaction() as tx:
+                        return operation(tx)
+                except _Conflict:
+                    continue
         raise VaultError("vault operation kept conflicting with concurrent writers")
-
-    def _encrypt(self, plaintext: bytes, associated_data: bytes) -> str:
-        ciphertext = self._cipher.encrypt(plaintext, associated_data=associated_data)
-        return base64.b64encode(ciphertext).decode("ascii")
 
     def _decrypt(self, stored: str, associated_data: bytes) -> bytes:
         try:
-            ciphertext = base64.b64decode(stored, validate=True)
+            ciphertext = base64.b64decode(stored.removeprefix(_AAD_VERSION), validate=True)
             return self._cipher.decrypt(ciphertext, associated_data=associated_data)
         except Exception as exc:
             raise VaultError("vault record failed decryption or authentication") from exc
 
     def _session_row(self, tx: _Tx, tenant: str, session: str) -> tuple[str | None, bytes]:
         """Return (nonce, plaintext lookup key), creating the session row if needed."""
-        aad = _aad(tenant, session, "lookup_key")
-        rows = tx.select("sessions", ("nonce", "lookup_key"), _scope(tenant, session))
+        scope = _scope(tenant, session)
+        aad = _record_aad(scope["tenant"], scope["session"], "lookup_key")
+        rows = tx.select("sessions", ("nonce", "lookup_key"), scope)
         if rows:
-            return rows[0][0], self._decrypt(rows[0][1], aad)
+            nonce, stored = rows[0]
+            if not stored.startswith(_AAD_VERSION):
+                aad = _aad(tenant, session, "lookup_key")
+            return nonce, self._decrypt(stored, aad)
         key = secrets.token_bytes(32)
         tx.insert(
             "sessions",
             {
-                **_scope(tenant, session),
-                "lookup_key": self._encrypt(key, aad),
+                **scope,
+                "lookup_key": _seal(self._cipher, key, aad),
                 "created_at": time.time(),
             },
         )
@@ -175,7 +192,11 @@ class _SQLVault:
                     "lookup": lookup,
                     "token_hash": _digest(token),
                     "token": token,
-                    "payload": self._encrypt(payload, _aad(tenant, session_id, token)),
+                    "payload": _seal(
+                        self._cipher,
+                        payload,
+                        _record_aad(scope["tenant"], scope["session"], "payload", token),
+                    ),
                     "created_at": time.time(),
                 },
             )
@@ -184,7 +205,12 @@ class _SQLVault:
         return self._run(operation)
 
     def _record(self, tenant: str, session: str, token: str, stored: str) -> TokenRecord:
-        data = json.loads(self._decrypt(stored, _aad(tenant, session, token)))
+        aad = (
+            _record_aad(_digest(tenant), _digest(session), "payload", token)
+            if stored.startswith(_AAD_VERSION)
+            else _aad(tenant, session, token)
+        )
+        data = json.loads(self._decrypt(stored, aad))
         return TokenRecord(
             token=token,
             namespace=data["namespace"],
@@ -198,16 +224,22 @@ class _SQLVault:
     ) -> TokenRecord | None:
         tenant = json.dumps(tenant_id)
         where = {**_scope(tenant, session_id), "token_hash": _digest(token)}
-        rows = self._run(lambda tx: tx.select("tokens", ("payload",), where))
-        return self._record(tenant, session_id, token, rows[0][0]) if rows else None
+
+        def operation(tx: _Tx) -> TokenRecord | None:
+            rows = tx.select("tokens", ("payload",), where)
+            return self._record(tenant, session_id, token, rows[0][0]) if rows else None
+
+        return self._run(operation)
 
     def list_records(self, *, session_id: str, tenant_id: str | None) -> list[TokenRecord]:
         tenant = json.dumps(tenant_id)
         where = _scope(tenant, session_id)
-        rows = self._run(
-            lambda tx: tx.select("tokens", ("token", "payload"), where, order_by="created_at")
-        )
-        return [self._record(tenant, session_id, token, stored) for token, stored in rows]
+
+        def operation(tx: _Tx) -> list[TokenRecord]:
+            rows = tx.select("tokens", ("token", "payload"), where, order_by="created_at")
+            return [self._record(tenant, session_id, token, stored) for token, stored in rows]
+
+        return self._run(operation)
 
     def clear_session(self, *, session_id: str, tenant_id: str | None) -> None:
         where = _scope(json.dumps(tenant_id), session_id)
@@ -217,6 +249,63 @@ class _SQLVault:
             tx.delete("sessions", where)
 
         self._run(operation)
+
+    def purge(self, *, older_than: timedelta | float) -> int:
+        """Delete expired sessions and their tokens, returning the deleted session count."""
+        seconds = older_than.total_seconds() if isinstance(older_than, timedelta) else older_than
+        if not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("older_than must be a finite, nonnegative duration")
+        cutoff = time.time() - seconds
+
+        def operation(tx: _Tx) -> int:
+            count = 0
+            for tenant, session, created_at in tx.select(
+                "sessions", ("tenant", "session", "created_at"), {}
+            ):
+                if created_at < cutoff:
+                    scope = {"tenant": tenant, "session": session}
+                    tx.delete("tokens", scope)
+                    tx.delete("sessions", scope)
+                    count += 1
+            return count
+
+        return self._run(operation)
+
+    def rewrap(self, new_cipher: Cipher) -> int:
+        """Rotate ciphertexts and return the number of sessions and tokens re-encrypted.
+
+        Pause other vault instances during rotation and reopen them with the new cipher.
+        Legacy records require original IDs to reconstruct their associated data and cause
+        rotation to fail atomically.
+        """
+
+        def operation(tx: _Tx) -> int:
+            count = 0
+            for table, column, extra_keys in (
+                ("sessions", "lookup_key", ()),
+                ("tokens", "payload", ("lookup", "token")),
+            ):
+                for tenant, session, stored, *extra in tx.select(
+                    table, ("tenant", "session", column, *extra_keys), {}
+                ):
+                    if not stored.startswith(_AAD_VERSION):
+                        raise VaultError("cannot rewrap legacy vault records without original IDs")
+                    scope = {"tenant": tenant, "session": session}
+                    if extra:
+                        scope["lookup"] = extra[0]
+                    aad = _record_aad(tenant, session, column, extra[1] if extra else "")
+                    tx.update(
+                        table, column, _seal(new_cipher, self._decrypt(stored, aad), aad), scope
+                    )
+                    count += 1
+            return count
+
+        with self._lock:
+            if isinstance(self._cipher, _PlaintextCipher):
+                raise VaultError("cannot rewrap a plaintext vault")
+            count = self._run(operation)
+            self._cipher = new_cipher
+            return count
 
 
 class _SQLAlchemyTx:
@@ -250,6 +339,10 @@ class _SQLAlchemyTx:
     def delete(self, table: str, where: Mapping[str, Any]) -> None:
         t = self._tables[table]
         self._conn.execute(t.delete().where(*self._where(t, where)))
+
+    def update(self, table: str, column: str, value: str, where: Mapping[str, Any]) -> None:
+        t = self._tables[table]
+        self._conn.execute(t.update().where(*self._where(t, where)).values({column: value}))
 
 
 class SQLAlchemyVault(_SQLVault):
@@ -368,7 +461,9 @@ class _DBAPITx:
         where: Mapping[str, Any],
         order_by: str | None = None,
     ) -> list[Sequence[Any]]:
-        sql = f"SELECT {', '.join(columns)} FROM {self._tables[table]} WHERE {self._where(where)}"
+        sql = f"SELECT {', '.join(columns)} FROM {self._tables[table]}"
+        if where:
+            sql += f" WHERE {self._where(where)}"
         if order_by is not None:
             sql += f" ORDER BY {order_by}"
         self._execute(sql, list(where.values()))
@@ -390,6 +485,10 @@ class _DBAPITx:
     def delete(self, table: str, where: Mapping[str, Any]) -> None:
         sql = f"DELETE FROM {self._tables[table]} WHERE {self._where(where)}"
         self._execute(sql, list(where.values()))
+
+    def update(self, table: str, column: str, value: str, where: Mapping[str, Any]) -> None:
+        sql = f"UPDATE {self._tables[table]} SET {column} = {{}} WHERE {self._where(where)}"
+        self._execute(sql, [value, *where.values()])
 
 
 class DBAPIVault(_SQLVault):
