@@ -2,7 +2,7 @@
 
 All notable changes to `dbcloak` are documented in this file.
 
-## [0.2.0.dev0] - Unreleased (`release/v0.2.0`)
+## [0.2.0] - 2026-12-17
 
 ### Added
 - **Python 3.10 support** (`requires-python = ">=3.10"`).
