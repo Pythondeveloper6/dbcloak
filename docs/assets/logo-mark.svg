@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="dbcloak">
+  <defs>
+    <linearGradient id="dbc-indigo" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop stop-color="#4338ca"/>
+      <stop offset="1" stop-color="#252063"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#dbc-indigo)"/>
+  <path d="M27 12 12 21v22l15 9v-8l-8-5V25l8-5Z" fill="#fff"/>
+  <path d="m37 12 15 9v22l-15 9v-8l8-5V25l-8-5Z" fill="#c7d2fe"/>
+  <path d="m32 24 8 8-8 8-8-8Z" fill="#fff"/>
+</svg>

@@ -1,13 +1,29 @@
-# dbcloak
+<div align="center">
+
+<a href="https://pythondeveloper6.github.io/dbcloak/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Pythondeveloper6/dbcloak/main/docs/assets/logo-dark.svg">
+    <img alt="dbcloak" src="https://raw.githubusercontent.com/Pythondeveloper6/dbcloak/main/docs/assets/logo-light.svg" height="64">
+  </picture>
+</a>
 
 **Schema-aware, policy-driven, reversible data-masking middleware between Python databases/ORMs and LLMs.**
 
 [![CI](https://github.com/Pythondeveloper6/dbcloak/actions/workflows/ci.yml/badge.svg)](https://github.com/Pythondeveloper6/dbcloak/actions/workflows/ci.yml)
 [![Docs](https://github.com/Pythondeveloper6/dbcloak/actions/workflows/docs.yml/badge.svg)](https://pythondeveloper6.github.io/dbcloak/)
 [![PyPI](https://img.shields.io/pypi/v/dbcloak.svg)](https://pypi.org/project/dbcloak/)
+[![Downloads](https://api.pepy.tech/personalized-badge/dbcloak?period=TOTAL&units=NONE&left_text=Downloads&right_color=BLUE)](https://pepy.tech/projects/dbcloak)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Zero Core Dependencies](https://img.shields.io/badge/core%20dependencies-0-brightgreen.svg)](pyproject.toml)
+
+[**Documentation**](https://pythondeveloper6.github.io/dbcloak/) ·
+[Getting Started](https://pythondeveloper6.github.io/dbcloak/getting-started/) ·
+[SQL Guard & MCP Agents](https://pythondeveloper6.github.io/dbcloak/sql-and-agents/) ·
+[Examples](https://pythondeveloper6.github.io/dbcloak/examples/) ·
+[Threat Model](https://pythondeveloper6.github.io/dbcloak/threat-model/)
+
+</div>
 
 `dbcloak` sits between your database/ORM (Django ORM, SQLAlchemy, raw SQL / DB-API, Pydantic, or plain dicts) and any LLM SDK (OpenAI, Anthropic, Gemini, LiteLLM, LangChain, MCP). It replaces sensitive columns with session-scoped, reversible tokens before data leaves your app—and restores them safely on the way back.
 

@@ -1,6 +1,19 @@
-# dbcloak
+<div align="center">
 
-**Schema-aware, policy-driven, reversible data-masking middleware between Python databases/ORMs and LLMs.**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img alt="dbcloak" src="assets/logo-light.svg" height="64">
+</picture>
+
+<p><strong>Schema-aware, policy-driven, reversible data-masking middleware between Python databases/ORMs and LLMs.</strong></p>
+
+<p>
+  <a href="https://pypi.org/project/dbcloak/"><img alt="PyPI" src="https://img.shields.io/pypi/v/dbcloak.svg"></a>
+  <a href="https://pepy.tech/projects/dbcloak"><img alt="Downloads" src="https://api.pepy.tech/personalized-badge/dbcloak?period=TOTAL&units=NONE&left_text=Downloads&right_color=BLUE"></a>
+  <a href="https://github.com/Pythondeveloper6/dbcloak/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Pythondeveloper6/dbcloak/actions/workflows/ci.yml/badge.svg"></a>
+</p>
+
+</div>
 
 `dbcloak` protects sensitive database data across the full AI lifecycle:
 
