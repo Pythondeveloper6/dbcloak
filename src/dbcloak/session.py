@@ -901,6 +901,8 @@ class MaskSession:
         max_rows: int = _DEFAULT_MAX_ROWS,
         output: tools.ToolOutput = "dicts",
         can_unmask: CanUnmaskCallback | None = None,
+        sanitize_errors: bool = False,
+        error_code: str = "TOOL_ERROR",
     ) -> tools.ToolDecorator:
         """Decorator for agent/MCP tools: see :func:`dbcloak.tools.cloak_tool`."""
         return tools.cloak_tool(
@@ -910,7 +912,17 @@ class MaskSession:
             max_rows=max_rows,
             output=output,
             can_unmask=can_unmask,
+            sanitize_errors=sanitize_errors,
+            error_code=error_code,
         )
+
+    def unmask_tool_call(self, name: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate and detokenize tool arguments for a tool registered on ``Masker``."""
+        return self._masker.tools.unmask_tool_call(self, name, args)
+
+    def mask_tool_result(self, name: str, result: Any) -> Any:
+        """Mask and format a tool return value for a tool registered on ``Masker``."""
+        return self._masker.tools.mask_tool_result(self, name, result)
 
     # -- prompting ---------------------------------------------------------------------------
 

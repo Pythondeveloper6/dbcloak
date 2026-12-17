@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
+import re
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from dbcloak.exceptions import PolicyError, SchemaDriftError
 from dbcloak.transforms import (
@@ -13,9 +15,14 @@ from dbcloak.transforms import (
     KeepTransform,
     NestedTransform,
     ScrubTextTransform,
+    TokenTransform,
     Transform,
+    _check_namespace,
 )
 from dbcloak.types import SourceKey, UnmappedBehavior
+
+if TYPE_CHECKING:
+    from dbcloak.metadata import MetadataReader
 
 
 def _aliases(source: SourceKey) -> set[str]:
@@ -53,6 +60,73 @@ def _copy_rules(rules: Mapping[str, Any], where: str) -> dict[str, Any]:
         else:
             raise PolicyError(f"rule for {where}.{key} must be a Transform or a dict, got {rule!r}")
     return out
+
+
+def _serial_name(source: SourceKey) -> str:
+    """String a source key is serialized as: its table name when it has one."""
+    if isinstance(source, str):
+        return source
+    for value in (
+        getattr(getattr(source, "_meta", None), "db_table", None),
+        getattr(source, "__tablename__", None),
+        getattr(getattr(source, "__table__", None), "name", None),
+    ):
+        if isinstance(value, str) and value:
+            return value
+    return source_name(source)
+
+
+def _rule_from_dict(data: Any, where: str) -> Any:
+    kind = data.get("type") if isinstance(data, Mapping) else None
+    try:
+        if kind == "keep":
+            return KeepTransform()
+        if kind == "drop":
+            return DropTransform()
+        if kind == "token":
+            leak_guard = data.get("leak_guard")
+            if leak_guard is None or isinstance(leak_guard, bool):
+                return TokenTransform(data["namespace"], leak_guard)
+        elif kind == "nested":
+            if isinstance(data["source"], str):
+                return NestedTransform(data["source"])
+        elif kind == "scrub_text":
+            patterns = []
+            for item in data["patterns"]:
+                _check_namespace(item["namespace"])
+                regex = re.compile(item["pattern"], item.get("flags", 0))
+                if regex.match(""):
+                    raise PolicyError(f"scrub_text pattern for {where} matches the empty string")
+                patterns.append((item["namespace"], regex))
+            return ScrubTextTransform(tuple(patterns))
+        elif kind == "json":
+            fields = data["fields"]
+            if isinstance(fields, Mapping):
+                return {k: _rule_from_dict(v, f"{where}.{k}") for k, v in fields.items()}
+    except (KeyError, TypeError, ValueError, re.error) as exc:
+        raise PolicyError(f"invalid {kind} rule for {where}: {exc!r}") from exc
+    raise PolicyError(f"invalid rule for {where}: {data!r}")
+
+
+def _describe_rule(rule: Any) -> str:
+    if isinstance(rule, TokenTransform):
+        guard = "" if rule.leak_guard is None else f", leak_guard={rule.leak_guard}"
+        return f"token({rule.namespace}{guard})"
+    if isinstance(rule, NestedTransform):
+        return f"nested({_serial_name(rule.source)})"
+    if isinstance(rule, ScrubTextTransform):
+        parts = [namespace for namespace, _ in rule.patterns]
+        parts += [type(r).__name__ for r in rule.recognizers]
+        return f"scrub_text({', '.join(parts)})"
+    if isinstance(rule, KeepTransform):
+        return "keep"
+    if isinstance(rule, DropTransform):
+        return "drop"
+    return type(rule).__name__
+
+
+def _cell(text: str) -> str:
+    return " ".join(text.replace("|", "\\|").split())
 
 
 def _model_schema(model: Any) -> tuple[list[tuple[set[str], str]], set[str]]:
@@ -237,6 +311,128 @@ class Policy:
             )
         if problems:
             raise SchemaDriftError("\n".join(problems))
+
+    def validate_database(
+        self,
+        engine: Any,
+        tables: Mapping[SourceKey, str],
+        *,
+        reader: MetadataReader | None = None,
+        encrypted_columns: Mapping[SourceKey, Iterable[str]] | None = None,
+        allow_encrypted_keep: Mapping[SourceKey, Iterable[str]] | None = None,
+    ) -> None:
+        """Fail if live table columns and policy rules have drifted apart."""
+        from dbcloak.metadata import validate_database
+
+        validate_database(
+            self,
+            engine,
+            tables,
+            reader=reader,
+            encrypted_columns=encrypted_columns,
+            allow_encrypted_keep=allow_encrypted_keep,
+        )
+
+    @classmethod
+    def scaffold(
+        cls,
+        engine: Any,
+        tables: Mapping[str, str],
+        *,
+        reader: MetadataReader | None = None,
+        encrypted_columns: Mapping[str, Iterable[str]] | None = None,
+    ) -> str:
+        """Return Python source for a starting policy covering ``tables``."""
+        from dbcloak.metadata import scaffold_policy
+
+        return scaffold_policy(engine, tables, reader=reader, encrypted_columns=encrypted_columns)
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-serializable form of the policy. Class source keys become their table name."""
+
+        def dump(rule: Any, where: str) -> dict[str, Any]:
+            if isinstance(rule, dict):
+                fields = {k: dump(v, f"{where}.{k}") for k, v in rule.items()}
+                return {"type": "json", "fields": fields}
+            kind = type(rule)
+            if kind is KeepTransform:
+                return {"type": "keep"}
+            if kind is DropTransform:
+                return {"type": "drop"}
+            if kind is TokenTransform:
+                out: dict[str, Any] = {"type": "token", "namespace": rule.namespace}
+                if rule.leak_guard is not None:
+                    out["leak_guard"] = rule.leak_guard
+                return out
+            if kind is NestedTransform:
+                return {"type": "nested", "source": _serial_name(self.resolve_source(rule.source))}
+            if kind is ScrubTextTransform:
+                if rule.recognizers:
+                    raise PolicyError(f"rule for {where} uses recognizers, which are not data")
+                return {
+                    "type": "scrub_text",
+                    "patterns": [
+                        {"namespace": ns, "pattern": rx.pattern, "flags": rx.flags}
+                        for ns, rx in rule.patterns
+                    ],
+                }
+            raise PolicyError(f"rule for {where} ({kind.__name__}) cannot be serialized")
+
+        sources: dict[str, Any] = {}
+        for source, rules in self._rules.items():
+            name = _serial_name(source)
+            if name in sources:
+                raise PolicyError(f"several sources serialize as {name!r}")
+            sources[name] = {k: dump(v, f"{name}.{k}") for k, v in rules.items()}
+        return {"unmapped": self.unmapped, "sources": sources}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Policy:
+        """Build a policy from the output of to_dict()."""
+        sources = data.get("sources") if isinstance(data, Mapping) else None
+        if not isinstance(sources, Mapping) or set(data) - {"unmapped", "sources"}:
+            raise PolicyError("policy data must have 'sources' and, optionally, 'unmapped'")
+        rules: dict[SourceKey, dict[str, Any]] = {}
+        for name, fields in sources.items():
+            if not isinstance(fields, Mapping):
+                raise PolicyError(f"rules for source {name!r} must be an object")
+            rules[name] = {k: _rule_from_dict(v, f"{name}.{k}") for k, v in fields.items()}
+        return cls(rules, unmapped=data.get("unmapped", "error"))
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
+
+    @classmethod
+    def from_json(cls, text: str) -> Policy:
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise PolicyError(f"policy is not valid JSON: {exc}") from exc
+        return cls.from_dict(data)
+
+    def fingerprint(self) -> str:
+        """Stable 16-character id of the rules, independent of insertion order."""
+        canonical = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+    def report(self) -> str:
+        """Markdown table of every classified field, for security and privacy review."""
+        rows: list[tuple[str, str, str, str]] = []
+
+        def walk(source: str, rules: Mapping[str, Any], prefix: str) -> None:
+            for field, rule in rules.items():
+                if isinstance(rule, dict):
+                    walk(source, rule, f"{prefix}{field}.")
+                else:
+                    rows.append(
+                        (source, f"{prefix}{field}", rule.field_class, _describe_rule(rule))
+                    )
+
+        for key, rules in self._rules.items():
+            walk(_serial_name(key), rules, "")
+        lines = ["| Source | Field | Class | Rule |", "| --- | --- | --- | --- |"]
+        lines += [f"| {' | '.join(_cell(c) for c in row)} |" for row in sorted(rows)]
+        return "\n".join(lines)
 
     def validate_keys(self, source: SourceKey, keys: Iterable[str]) -> None:
         """Fail if any of ``keys`` is unclassified (under ``unmapped='error'``)."""

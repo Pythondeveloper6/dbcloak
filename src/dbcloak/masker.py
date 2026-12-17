@@ -5,12 +5,13 @@ from __future__ import annotations
 import secrets
 import string
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from dbcloak.adapters import default_adapters
 from dbcloak.policy import Policy
 from dbcloak.session import MaskedBatch, MaskSession
-from dbcloak.types import AuditEvent, AuditHook, SourceAdapter, Vault
+from dbcloak.tools import ToolOutput, ToolRegistry, ToolSpec
+from dbcloak.types import AuditEvent, AuditHook, CanUnmaskCallback, SourceAdapter, SourceKey, Vault
 from dbcloak.vault import MemoryVault
 
 __all__ = ["MaskSession", "MaskedBatch", "Masker"]
@@ -35,12 +36,37 @@ class Masker:
         self._adapters: list[SourceAdapter] = list(
             default_adapters() if adapters is None else adapters
         )
+        self.tools = ToolRegistry()
 
     def register_adapter(self, adapter: SourceAdapter, *, prepend: bool = True) -> None:
         if prepend:
             self._adapters.insert(0, adapter)
         else:
             self._adapters.append(adapter)
+
+    def register_tool(
+        self,
+        name: str,
+        *,
+        source: SourceKey | None = None,
+        allow: Mapping[str, str] | None = None,
+        max_rows: int = 1000,
+        output: ToolOutput = "dicts",
+        can_unmask: CanUnmaskCallback | None = None,
+        sanitize_errors: bool = False,
+        error_code: str = "TOOL_ERROR",
+    ) -> ToolSpec:
+        """Register a named agent/MCP tool for centralized unmask_tool_call/mask_tool_result."""
+        return self.tools.register(
+            name,
+            source=source,
+            allow=allow,
+            max_rows=max_rows,
+            output=output,
+            can_unmask=can_unmask,
+            sanitize_errors=sanitize_errors,
+            error_code=error_code,
+        )
 
     def session(
         self,

@@ -19,6 +19,7 @@ from dbcloak.exceptions import (
     VaultError,
 )
 from dbcloak.masker import MaskedBatch, Masker, MaskSession
+from dbcloak.metadata import ColumnInfo, MetadataReader, SQLAlchemyMetadataReader
 from dbcloak.policy import Policy
 from dbcloak.recognizers import (
     KnownValuesRecognizer,
@@ -27,6 +28,8 @@ from dbcloak.recognizers import (
     known_values,
     locale_pack,
 )
+from dbcloak.testing import FidelityReport, fidelity_check
+from dbcloak.tools import SanitizedToolError, ToolRegistry, ToolSpec
 from dbcloak.types import (
     AuditEvent,
     AuditHook,
@@ -48,34 +51,42 @@ __all__ = [
     "AuditHook",
     "CanUnmaskCallback",
     "Cipher",
+    "ColumnInfo",
     "DBAPIVault",
     "DbCloakError",
     "ExtractionError",
     "FernetCipher",
+    "FidelityReport",
     "KnownValuesRecognizer",
     "MaskSession",
     "MaskedBatch",
     "Masker",
     "MemoryVault",
+    "MetadataReader",
     "Policy",
     "PolicyError",
     "Recognizer",
     "RedisVault",
     "RegexRecognizer",
     "RowLimitExceeded",
+    "SQLAlchemyMetadataReader",
     "SQLAlchemyVault",
     "SQLGuardError",
     "SQLiteVault",
+    "SanitizedToolError",
     "ScanFinding",
     "SchemaDriftError",
     "SourceAdapter",
     "TokenRecord",
     "TokenResolutionError",
+    "ToolRegistry",
+    "ToolSpec",
     "UnauthorizedUnmaskError",
     "UnmappedFieldError",
     "Vault",
     "VaultError",
     "__version__",
+    "fidelity_check",
     "known_values",
     "locale_pack",
     "transforms",
