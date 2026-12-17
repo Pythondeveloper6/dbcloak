@@ -15,8 +15,72 @@ _PREFIX_RE = re.compile(
     r"|[a-z0-9]{4}(?:-(?:[1-9][0-9]{0,9}\]?)?)?))?)?)?"
 )
 
+_BODY = r"([a-z][a-z0-9_]{0,31}-[a-z0-9]{4}-[1-9][0-9]{0,9})"
+
+# Spaces or tabs inside the brackets, or one missing closing bracket. Never both.
+NEAR_MISS_RE = re.compile(
+    rf"\[\[(?:(?:[ \t]{{1,8}}{_BODY}[ \t]{{0,8}}|{_BODY}[ \t]{{1,8}})\]\]|{_BODY}\](?!\]))"
+)
+
 Resolver = Callable[[str, str], str | None]
 """Called with ``(token, namespace)``; returns the replacement, or ``None`` to keep the token."""
+
+
+def near_miss_body(match: re.Match[str]) -> str:
+    """The ``namespace-nonce-seq`` part of a ``NEAR_MISS_RE`` match."""
+    return str(match[1] or match[2] or match[3])
+
+
+def find_tokens(text: str) -> list[str]:
+    """All token-shaped strings in ``text``, in order, whether or not they resolve."""
+    return [match[0] for match in TOKEN_RE.finditer(text)]
+
+
+def repair_near_miss_tokens(text: str, resolver: Resolver) -> tuple[str, int]:
+    """Rewrite near-miss tokens to their exact form, only where ``resolver`` knows the token.
+
+    Returns ``(repaired_text, repair_count)``. Values are not substituted.
+    """
+    count = 0
+
+    def repair(match: re.Match[str]) -> str:
+        nonlocal count
+        body = near_miss_body(match)
+        token = f"[[{body}]]"
+        if resolver(token, body.partition("-")[0]) is None:
+            return match[0]
+        count += 1
+        return token
+
+    return NEAR_MISS_RE.sub(repair, text), count
+
+
+# A scheme-qualified or protocol-relative URL, or a Markdown reference-link definition.
+_URL_RE = re.compile(r"(?:https?:)?//\S*|^ {0,3}\[[^\]\n]+\]:[ \t]*\S*", re.I | re.M)
+
+
+def url_spans(text: str) -> list[tuple[int, int]]:
+    """Sorted, non-overlapping spans of ``text`` covering URLs and Markdown link/image targets.
+
+    shortcut: lexical, on the masked text; HTML attributes without ``//`` and URLs assembled from
+    restored values are not seen. Use a real renderer-side allowlist if those matter.
+    """
+    spans = [match.span() for match in _URL_RE.finditer(text)]
+    pos = 0
+    while (start := text.find("](", pos)) >= 0:
+        pos, depth = start + 2, 1
+        # An unclosed target runs to the end of the paragraph, to fail closed.
+        while pos < len(text) and depth and not text.startswith("\n\n", pos):
+            depth += {"(": 1, ")": -1}.get(text[pos], 0)
+            pos += 1
+        spans.append((start + 2, pos))
+    merged: list[tuple[int, int]] = []
+    for begin, end in sorted(spans):
+        if merged and begin <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((begin, end))
+    return merged
 
 
 class TokenStreamParser:

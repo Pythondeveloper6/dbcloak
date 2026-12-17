@@ -41,6 +41,18 @@ class AuditEvent:
     leak_guard_hits: int = 0
     denied_tokens: int = 0
     subject_tokens: tuple[str, ...] = ()
+    unresolved_tokens: int = 0
+    repaired_tokens: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ScanFinding:
+    """Position of a known sensitive value in scanned text. Never holds the value itself."""
+
+    namespace: str
+    token: str
+    start: int
+    end: int
 
 
 AuditHook = Callable[[AuditEvent], None]

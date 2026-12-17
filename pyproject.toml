@@ -7,7 +7,7 @@ name = "dbcloak"
 dynamic = ["version"]
 description = "Schema-aware, policy-driven, reversible data-masking middleware between Python databases/ORMs and LLMs."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Mahmoud Ahmed", email = "pythondeveloper6@gmail.com" }]
@@ -32,6 +32,7 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -49,6 +50,7 @@ django = ["Django>=4.2"]
 sqlalchemy = ["SQLAlchemy>=2.0"]
 pydantic = ["pydantic>=2.0"]
 sql = ["sqlglot>=25.0"]
+redis = ["redis>=5.0"]
 
 [project.urls]
 Homepage = "https://github.com/Pythondeveloper6/dbcloak"
@@ -69,6 +71,8 @@ dev = [
     "pydantic>=2.7",
     "cryptography>=42.0",
     "sqlglot>=25.0",
+    "redis>=5.0",
+    "fakeredis>=2.20",
 ]
 docs = [
     "mkdocs-material>=9.5",
@@ -110,7 +114,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.10"
 strict = true
 warn_unreachable = true
 packages = ["dbcloak"]
@@ -119,7 +123,7 @@ mypy_path = "src"
 [tool.ruff]
 line-length = 100
 src = ["src", "tests"]
-target-version = "py311"
+target-version = "py310"
 
 [tool.ruff.lint]
 select = [

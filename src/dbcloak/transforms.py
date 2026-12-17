@@ -3,24 +3,36 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import ClassVar
 
 from dbcloak.exceptions import PolicyError
+from dbcloak.recognizers import (
+    KnownValuesRecognizer,
+    Recognizer,
+    RegexRecognizer,
+    known_values,
+    locale_pack,
+)
 from dbcloak.types import FieldClass, SourceKey
 
 __all__ = [
     "DEFAULT_PATTERNS",
     "DropTransform",
     "KeepTransform",
+    "KnownValuesRecognizer",
     "NestedTransform",
+    "Recognizer",
+    "RegexRecognizer",
     "ScrubTextTransform",
     "TokenTransform",
     "Transform",
     "drop",
     "keep",
+    "known_values",
+    "locale_pack",
     "nested",
     "scrub_text",
     "token",
@@ -89,6 +101,7 @@ class ScrubTextTransform(Transform):
     field_class: ClassVar[FieldClass] = "scrubbed"
     # (namespace, compiled pattern), in application order; a tuple keeps the transform hashable.
     patterns: tuple[tuple[str, re.Pattern[str]], ...]
+    recognizers: tuple[Recognizer, ...] = ()
 
 
 def token(namespace: str, *, leak_guard: bool | None = None) -> TokenTransform:
@@ -119,8 +132,9 @@ def scrub_text(
     patterns: Mapping[str, str | re.Pattern[str]] | None = None,
     *,
     namespace_prefix: str = "pii",
+    recognizers: Sequence[Recognizer] = (),
 ) -> ScrubTextTransform:
-    """Send free text with regex matches replaced by ``<namespace_prefix>_<name>`` tokens.
+    """Send free text with regex and recognizer matches replaced by reversible tokens.
 
     Passing ``patterns`` replaces the built-ins; merge with ``DEFAULT_PATTERNS`` to extend them.
     """
@@ -132,4 +146,4 @@ def scrub_text(
         if regex.match(""):
             raise PolicyError(f"scrub_text pattern {name!r} matches the empty string")
         compiled.append((namespace, regex))
-    return ScrubTextTransform(tuple(compiled))
+    return ScrubTextTransform(tuple(compiled), tuple(recognizers))

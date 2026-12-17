@@ -1,4 +1,4 @@
-"""Token vaults (in-memory and SQLite) plus an optional Fernet-based cipher."""
+"""Token vaults (in-memory and SQLite) plus optional Fernet and AES-GCM ciphers."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -376,3 +378,80 @@ class FernetCipher:
         if not hmac.compare_digest(sealed[:32], hashlib.sha256(associated_data).digest()):
             raise VaultError("ciphertext is bound to different associated data")
         return sealed[32:]
+
+
+class AESGCMCipher:
+    """``Cipher`` backed by AES-GCM with native associated data (install ``dbcloak[crypto]``).
+
+    Ciphertexts are ``nonce (12 random bytes) || ciphertext || tag``. With random nonces, rotate
+    the key well before 2**32 encryptions.
+    """
+
+    def __init__(self, key: bytes) -> None:
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        except ImportError as exc:
+            raise ImportError(
+                "AESGCMCipher requires the 'cryptography' package: pip install 'dbcloak[crypto]'"
+            ) from exc
+        if len(key) not in (16, 24, 32):
+            raise ValueError("AES-GCM key must be 16, 24, or 32 bytes")
+        self._aesgcm = AESGCM(key)
+
+    @staticmethod
+    def generate_key() -> bytes:
+        return os.urandom(32)
+
+    def encrypt(self, plaintext: bytes, *, associated_data: bytes = b"") -> bytes:
+        nonce = os.urandom(12)
+        return nonce + self._aesgcm.encrypt(nonce, plaintext, associated_data)
+
+    def decrypt(self, ciphertext: bytes, *, associated_data: bytes = b"") -> bytes:
+        from cryptography.exceptions import InvalidTag
+
+        if len(ciphertext) < 28:  # nonce + tag
+            raise VaultError("ciphertext is too short")
+        try:
+            return self._aesgcm.decrypt(ciphertext[:12], ciphertext[12:], associated_data)
+        except InvalidTag as exc:
+            raise VaultError("ciphertext failed authentication") from exc
+
+
+def _table_names(table_prefix: str, schema: str | None) -> tuple[str, str]:
+    """Validated, schema-qualified ``(sessions, tokens)`` table names, safe to interpolate."""
+    for label, name in (("table_prefix", table_prefix), ("schema", schema)):
+        if name is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ValueError(f"{label} must match ^[A-Za-z_][A-Za-z0-9_]*$, got {name!r}")
+    qualifier = f"{schema}." if schema is not None else ""
+    return f"{qualifier}{table_prefix}sessions", f"{qualifier}{table_prefix}tokens"
+
+
+def vault_ddl(*, table_prefix: str = "dbcloak_", schema: str | None = None) -> str:
+    """``CREATE TABLE`` DDL for ``SQLAlchemyVault`` / ``DBAPIVault`` with ``create_tables=False``.
+
+    Ciphertexts are stored as base64 ``TEXT`` so the same DDL works on most databases; on MySQL
+    widen ``payload`` to ``LONGTEXT`` if single values can exceed ~48 KB. This is not the schema
+    of ``SQLiteVault``.
+    """
+    sessions, tokens = _table_names(table_prefix, schema)
+    return f"""CREATE TABLE {sessions} (
+    tenant VARCHAR(64) NOT NULL,
+    session VARCHAR(64) NOT NULL,
+    nonce VARCHAR(255),
+    lookup_key TEXT NOT NULL,
+    created_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (tenant, session)
+);
+
+CREATE TABLE {tokens} (
+    tenant VARCHAR(64) NOT NULL,
+    session VARCHAR(64) NOT NULL,
+    lookup VARCHAR(64) NOT NULL,
+    token_hash VARCHAR(64) NOT NULL,
+    token TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (tenant, session, lookup),
+    UNIQUE (tenant, session, token_hash)
+);
+"""

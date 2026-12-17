@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from dbcloak import transforms
 from dbcloak.exceptions import (
@@ -19,44 +19,76 @@ from dbcloak.exceptions import (
     VaultError,
 )
 from dbcloak.masker import MaskedBatch, Masker, MaskSession
+from dbcloak.metadata import ColumnInfo, MetadataReader, SQLAlchemyMetadataReader
 from dbcloak.policy import Policy
+from dbcloak.recognizers import (
+    KnownValuesRecognizer,
+    Recognizer,
+    RegexRecognizer,
+    known_values,
+    locale_pack,
+)
+from dbcloak.testing import FidelityReport, fidelity_check
+from dbcloak.tools import SanitizedToolError, ToolRegistry, ToolSpec
 from dbcloak.types import (
     AuditEvent,
     AuditHook,
     CanUnmaskCallback,
     Cipher,
+    ScanFinding,
     SourceAdapter,
     TokenRecord,
     Vault,
 )
-from dbcloak.vault import FernetCipher, MemoryVault, SQLiteVault
+from dbcloak.vault import AESGCMCipher, FernetCipher, MemoryVault, SQLiteVault, vault_ddl
+from dbcloak.vault_redis import RedisVault
+from dbcloak.vault_sql import DBAPIVault, SQLAlchemyVault
 
 __all__ = [
+    "AESGCMCipher",
     "AdapterError",
     "AuditEvent",
     "AuditHook",
     "CanUnmaskCallback",
     "Cipher",
+    "ColumnInfo",
+    "DBAPIVault",
     "DbCloakError",
     "ExtractionError",
     "FernetCipher",
+    "FidelityReport",
+    "KnownValuesRecognizer",
     "MaskSession",
     "MaskedBatch",
     "Masker",
     "MemoryVault",
+    "MetadataReader",
     "Policy",
     "PolicyError",
+    "Recognizer",
+    "RedisVault",
+    "RegexRecognizer",
     "RowLimitExceeded",
+    "SQLAlchemyMetadataReader",
+    "SQLAlchemyVault",
     "SQLGuardError",
     "SQLiteVault",
+    "SanitizedToolError",
+    "ScanFinding",
     "SchemaDriftError",
     "SourceAdapter",
     "TokenRecord",
     "TokenResolutionError",
+    "ToolRegistry",
+    "ToolSpec",
     "UnauthorizedUnmaskError",
     "UnmappedFieldError",
     "Vault",
     "VaultError",
     "__version__",
+    "fidelity_check",
+    "known_values",
+    "locale_pack",
     "transforms",
+    "vault_ddl",
 ]
