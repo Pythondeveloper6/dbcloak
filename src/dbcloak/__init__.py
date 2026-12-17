@@ -29,14 +29,18 @@ from dbcloak.types import (
     TokenRecord,
     Vault,
 )
-from dbcloak.vault import FernetCipher, MemoryVault, SQLiteVault
+from dbcloak.vault import AESGCMCipher, FernetCipher, MemoryVault, SQLiteVault, vault_ddl
+from dbcloak.vault_redis import RedisVault
+from dbcloak.vault_sql import DBAPIVault, SQLAlchemyVault
 
 __all__ = [
+    "AESGCMCipher",
     "AdapterError",
     "AuditEvent",
     "AuditHook",
     "CanUnmaskCallback",
     "Cipher",
+    "DBAPIVault",
     "DbCloakError",
     "ExtractionError",
     "FernetCipher",
@@ -46,7 +50,9 @@ __all__ = [
     "MemoryVault",
     "Policy",
     "PolicyError",
+    "RedisVault",
     "RowLimitExceeded",
+    "SQLAlchemyVault",
     "SQLGuardError",
     "SQLiteVault",
     "SchemaDriftError",
@@ -59,4 +65,5 @@ __all__ = [
     "VaultError",
     "__version__",
     "transforms",
+    "vault_ddl",
 ]
