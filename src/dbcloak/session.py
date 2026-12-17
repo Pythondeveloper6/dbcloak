@@ -16,7 +16,7 @@ from collections.abc import (
 )
 from itertools import islice
 from types import TracebackType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from dbcloak import formatters, tools
 from dbcloak.exceptions import (
@@ -28,8 +28,20 @@ from dbcloak.exceptions import (
     UnauthorizedUnmaskError,
     UnmappedFieldError,
 )
-from dbcloak.parser import TOKEN_RE, Resolver, aparse_stream, parse_stream, parse_text
+from dbcloak.parser import (
+    NEAR_MISS_RE,
+    TOKEN_RE,
+    Resolver,
+    aparse_stream,
+    find_tokens,
+    near_miss_body,
+    parse_stream,
+    parse_text,
+    repair_near_miss_tokens,
+    url_spans,
+)
 from dbcloak.policy import source_name
+from dbcloak.recognizers import Recognizer, merge_spans
 from dbcloak.transforms import (
     DropTransform,
     KeepTransform,
@@ -41,11 +53,12 @@ from dbcloak.types import (
     AuditEvent,
     AuditEventType,
     CanUnmaskCallback,
+    ScanFinding,
     SourceAdapter,
     SourceKey,
     TokenRecord,
 )
-from dbcloak.vault import encode_value
+from dbcloak.vault import decode_value, encode_value
 
 if TYPE_CHECKING:
     from dbcloak.masker import Masker
@@ -54,10 +67,20 @@ _DEFAULT_MAX_ROWS = 1000
 _MAX_DEPTH = 32
 _LEAK_GUARD_MIN_LENGTH = 4
 
+UnresolvedBehavior = Literal["keep", "placeholder", "raise"]
+
+
+def _bounded(text: str) -> str:
+    left = r"(?<!\w)" if text[0].isalnum() else ""
+    right = r"(?!\w)" if text[-1].isalnum() else ""
+    return f"{left}{re.escape(text)}{right}"
+
 
 def _neutralize(text: str) -> str:
     # Token-shaped text coming from the database must never resolve when the model echoes it.
-    return TOKEN_RE.sub(r"[ [\1-\2-\3] ]", text)
+    # Near-misses too, or unmask(repair_near_miss=True) would resolve them.
+    text = TOKEN_RE.sub(r"[ [\1-\2-\3] ]", text)
+    return NEAR_MISS_RE.sub(lambda m: f"[ [{near_miss_body(m)}] ]", text)
 
 
 def _clean(value: Any, depth: int = 0) -> Any:
@@ -152,6 +175,11 @@ class MaskSession:
         self.clear_on_exit = clear_on_exit
         self._nonce: str | None = None
         self._next_seq: dict[str, int] = {}
+        # Leak-guard values -> token, seeded from the vault on first use, then kept up to date.
+        # shortcut: values added by another MaskSession object on the same session_id after
+        # seeding are not seen; add a vault revision counter if sessions are shared live.
+        self._eligible: dict[str, str] | None = None
+        self._pattern: re.Pattern[str] | None = None
 
     def __enter__(self) -> MaskSession:
         return self
@@ -164,6 +192,7 @@ class MaskSession:
     ) -> None:
         if self.clear_on_exit:
             self._vault.clear_session(session_id=self.session_id, tenant_id=self.tenant_id)
+            self._eligible = self._pattern = None
 
     # -- masking -----------------------------------------------------------------------------
 
@@ -424,6 +453,8 @@ class MaskSession:
             token_factory=lambda: self._new_token(namespace),
             metadata={"source": source, "field": where, "leak_guard": eligible},
         )
+        if eligible and self._eligible is not None:
+            self._remember(self._eligible, decode_value(value_type, encoded), token)
         subjects[token] = None
         return token
 
@@ -475,28 +506,126 @@ class MaskSession:
                 return self._tokenize(match[0], namespace, None, source, where, subjects)
 
             text = _sub_outside_tokens(pattern, replace, text)
+        if rule.recognizers:
+            text = self._apply_recognizers(text, rule.recognizers, source, where, subjects)
         return text
 
+    def _apply_recognizers(
+        self,
+        text: str,
+        recognizers: Sequence[Recognizer],
+        source: str,
+        where: str,
+        subjects: dict[str, None],
+    ) -> str:
+        # Apply recognizers only on segments outside existing tokens so we never split a token.
+        parts: list[str] = []
+        cursor = 0
+        for match in TOKEN_RE.finditer(text):
+            segment = text[cursor : match.start()]
+            if segment:
+                parts.append(self._replace_spans(segment, recognizers, source, where, subjects))
+            parts.append(match[0])
+            cursor = match.end()
+        tail = text[cursor:]
+        if tail:
+            parts.append(self._replace_spans(tail, recognizers, source, where, subjects))
+        return "".join(parts)
+
+    def _replace_spans(
+        self,
+        segment: str,
+        recognizers: Sequence[Recognizer],
+        source: str,
+        where: str,
+        subjects: dict[str, None],
+    ) -> str:
+        raw_spans: list[tuple[int, int, str]] = []
+        for rec in recognizers:
+            raw_spans.extend(rec.find(segment))
+        if not raw_spans:
+            return segment
+        merged = merge_spans(raw_spans)
+        out: list[str] = []
+        pos = 0
+        for start, end, namespace in merged:
+            out.append(segment[pos:start])
+            out.append(self._tokenize(segment[start:end], namespace, None, source, where, subjects))
+            pos = end
+        out.append(segment[pos:])
+        return "".join(out)
+
+    def mask_text(
+        self,
+        text: str,
+        *,
+        recognizers: Sequence[Recognizer] = (),
+        use_session_values: bool = True,
+        source: str = "<prompt>",
+    ) -> str:
+        """Mask a free-text prompt (such as a user message) using recognizers and session values."""
+        self._ensure_nonce()
+        subjects: dict[str, None] = {}
+        out = _neutralize(text)
+        if recognizers:
+            out = self._apply_recognizers(out, recognizers, source, "text", subjects)
+        hits = 0
+        if use_session_values:
+            matcher = self._leak_matcher()
+            if matcher is not None:
+                pattern, values = matcher
+
+                def replace(match: re.Match[str]) -> str:
+                    nonlocal hits
+                    tok = values[match[0]]
+                    hits += 1
+                    subjects[tok] = None
+                    return tok
+
+                out = _sub_outside_tokens(pattern, replace, out)
+        self._masker._emit(
+            AuditEvent(
+                event_type="mask",
+                session_id=self.session_id,
+                tenant_id=self.tenant_id,
+                actor_id=self.actor_id,
+                source=source,
+                row_count=1,
+                field_classes={"text": "scrubbed"},
+                leak_guard_hits=hits,
+                subject_tokens=tuple(subjects),
+            )
+        )
+        return out
+
+    def _remember(self, values: dict[str, str], value: Any, token: str) -> None:
+        text = str(value)
+        if len(text) >= _LEAK_GUARD_MIN_LENGTH and text not in values:
+            values[text] = token
+            self._pattern = None
+
+    def _leak_matcher(self) -> tuple[re.Pattern[str], dict[str, str]] | None:
+        values = self._eligible
+        if values is None:
+            values = {}
+            for record in self._records():
+                if record.metadata.get("leak_guard"):
+                    self._remember(values, record.raw_value, record.token)
+            self._eligible = values
+        if not values:
+            return None
+        if self._pattern is None:
+            # shortcut: one alternation over every eligible value in the session, O(values) per
+            # character; switch to Aho-Corasick if sessions grow to many thousands of tokens.
+            ordered = sorted(values, key=lambda t: (-len(t), t))
+            self._pattern = re.compile("|".join(_bounded(t) for t in ordered))
+        return self._pattern, values
+
     def _leak_guard(self, masked: list[dict[str, Any]], subjects: dict[str, None]) -> int:
-        tokens: dict[str, str] = {}
-        for record in self._records():
-            if not record.metadata.get("leak_guard"):
-                continue
-            text = str(record.raw_value)
-            if len(text) >= _LEAK_GUARD_MIN_LENGTH:
-                tokens.setdefault(text, record.token)
-        if not tokens:
+        matcher = self._leak_matcher()
+        if matcher is None:
             return 0
-
-        def bounded(text: str) -> str:
-            left = r"(?<!\w)" if text[0].isalnum() else ""
-            right = r"(?!\w)" if text[-1].isalnum() else ""
-            return f"{left}{re.escape(text)}{right}"
-
-        # shortcut: one alternation over every eligible value in the session, O(values) per
-        # character; switch to Aho-Corasick if sessions grow to many thousands of tokens.
-        ordered = sorted(tokens, key=lambda t: (-len(t), t))
-        pattern = re.compile("|".join(bounded(t) for t in ordered))
+        pattern, tokens = matcher
         hits = 0
 
         def replace(match: re.Match[str]) -> str:
@@ -532,14 +661,27 @@ class MaskSession:
         self,
         can_unmask: CanUnmaskCallback | None,
         denied_placeholder: str | None,
+        unresolved: UnresolvedBehavior,
+        unresolved_placeholder: str,
         resolved: dict[str, None],
         denied: list[str],
+        unknown: list[str],
+        *,
+        blocked: bool = False,
     ) -> Resolver:
+        if unresolved not in ("keep", "placeholder", "raise"):
+            raise ValueError("unresolved must be 'keep', 'placeholder' or 'raise'")
+
         def resolve(token: str, namespace: str) -> str | None:
             record = self._lookup(token)
             if record is None:
-                return None
-            if can_unmask is not None and not can_unmask(record.namespace, record.metadata):
+                unknown.append(token)
+                if unresolved == "raise":
+                    raise TokenResolutionError(f"unknown token {token}")
+                return unresolved_placeholder if unresolved == "placeholder" else None
+            if blocked or (
+                can_unmask is not None and not can_unmask(record.namespace, record.metadata)
+            ):
                 denied.append(token)
                 return denied_placeholder
             resolved[token] = None
@@ -548,7 +690,12 @@ class MaskSession:
         return resolve
 
     def _emit_reversal(
-        self, event_type: AuditEventType, resolved: Iterable[str], denied: list[str]
+        self,
+        event_type: AuditEventType,
+        resolved: Iterable[str],
+        denied: list[str],
+        unknown: Sequence[str] = (),
+        repaired: int = 0,
     ) -> None:
         self._masker._emit(
             AuditEvent(
@@ -558,6 +705,8 @@ class MaskSession:
                 actor_id=self.actor_id,
                 denied_tokens=len(denied),
                 subject_tokens=tuple(resolved),
+                unresolved_tokens=len(unknown),
+                repaired_tokens=repaired,
             )
         )
 
@@ -567,15 +716,47 @@ class MaskSession:
         *,
         can_unmask: CanUnmaskCallback | None = None,
         denied_placeholder: str | None = None,
+        unresolved: UnresolvedBehavior = "keep",
+        unresolved_placeholder: str = "[UNRESOLVED]",
+        repair_near_miss: bool = False,
+        block_urls: bool = False,
     ) -> str:
+        """Restore tokens in ``text``.
+
+        ``repair_near_miss`` also restores known tokens with spaces inside the brackets or one
+        missing closing bracket. ``block_urls`` denies tokens inside URLs and Markdown link or
+        image targets, so a rendered answer cannot send values to another host.
+        """
         resolved: dict[str, None] = {}
         denied: list[str] = []
+        unknown: list[str] = []
+        repaired = 0
+        state = (
+            can_unmask,
+            denied_placeholder,
+            unresolved,
+            unresolved_placeholder,
+            resolved,
+            denied,
+            unknown,
+        )
+        resolver = self._resolver(*state)
         try:
-            return parse_text(
-                text, self._resolver(can_unmask, denied_placeholder, resolved, denied)
-            )
+            if repair_near_miss:
+                text, repaired = repair_near_miss_tokens(
+                    text, lambda token, _: token if self._lookup(token) else None
+                )
+            out: list[str] = []
+            pos = 0
+            blocker = self._resolver(*state, blocked=True)
+            for start, end in url_spans(text) if block_urls else ():
+                out.append(parse_text(text[pos:start], resolver))
+                out.append(parse_text(text[start:end], blocker))
+                pos = end
+            out.append(parse_text(text[pos:], resolver))
+            return "".join(out)
         finally:
-            self._emit_reversal("unmask", resolved, denied)
+            self._emit_reversal("unmask", resolved, denied, unknown, repaired)
 
     def unmask_stream(
         self,
@@ -583,15 +764,25 @@ class MaskSession:
         *,
         can_unmask: CanUnmaskCallback | None = None,
         denied_placeholder: str | None = None,
+        unresolved: UnresolvedBehavior = "keep",
+        unresolved_placeholder: str = "[UNRESOLVED]",
     ) -> Iterator[str]:
         resolved: dict[str, None] = {}
         denied: list[str] = []
+        unknown: list[str] = []
+        resolver = self._resolver(
+            can_unmask,
+            denied_placeholder,
+            unresolved,
+            unresolved_placeholder,
+            resolved,
+            denied,
+            unknown,
+        )
         try:
-            yield from parse_stream(
-                chunks, self._resolver(can_unmask, denied_placeholder, resolved, denied)
-            )
+            yield from parse_stream(chunks, resolver)
         finally:
-            self._emit_reversal("unmask", resolved, denied)
+            self._emit_reversal("unmask", resolved, denied, unknown)
 
     async def aunmask_stream(
         self,
@@ -599,15 +790,50 @@ class MaskSession:
         *,
         can_unmask: CanUnmaskCallback | None = None,
         denied_placeholder: str | None = None,
+        unresolved: UnresolvedBehavior = "keep",
+        unresolved_placeholder: str = "[UNRESOLVED]",
     ) -> AsyncIterator[str]:
         resolved: dict[str, None] = {}
         denied: list[str] = []
-        resolver = self._resolver(can_unmask, denied_placeholder, resolved, denied)
+        unknown: list[str] = []
+        resolver = self._resolver(
+            can_unmask,
+            denied_placeholder,
+            unresolved,
+            unresolved_placeholder,
+            resolved,
+            denied,
+            unknown,
+        )
         try:
             async for out in aparse_stream(chunks, resolver):
                 yield out
         finally:
-            self._emit_reversal("unmask", resolved, denied)
+            self._emit_reversal("unmask", resolved, denied, unknown)
+
+    def find_tokens(self, text: str) -> list[str]:
+        """All token-shaped strings in ``text``, whether or not they resolve in this session."""
+        return find_tokens(text)
+
+    def scan(self, text: str) -> list[ScanFinding]:
+        """Find leak-guard-eligible values of this session appearing raw in ``text``.
+
+        Findings carry positions, namespace and token, never the value, so they are safe to log.
+        """
+        matcher = self._leak_matcher()
+        if matcher is None:
+            return []
+        pattern, tokens = matcher
+        findings: list[ScanFinding] = []
+        pos = 0
+        bounds = [match.span() for match in TOKEN_RE.finditer(text)]
+        for start, end in [*bounds, (len(text), len(text))]:
+            for match in pattern.finditer(text, pos, start):
+                token = tokens[match[0]]
+                namespace = token[2:].partition("-")[0]
+                findings.append(ScanFinding(namespace, token, match.start(), match.end()))
+            pos = end
+        return findings
 
     def unmask_args(
         self,

@@ -20,11 +20,19 @@ from dbcloak.exceptions import (
 )
 from dbcloak.masker import MaskedBatch, Masker, MaskSession
 from dbcloak.policy import Policy
+from dbcloak.recognizers import (
+    KnownValuesRecognizer,
+    Recognizer,
+    RegexRecognizer,
+    known_values,
+    locale_pack,
+)
 from dbcloak.types import (
     AuditEvent,
     AuditHook,
     CanUnmaskCallback,
     Cipher,
+    ScanFinding,
     SourceAdapter,
     TokenRecord,
     Vault,
@@ -44,17 +52,21 @@ __all__ = [
     "DbCloakError",
     "ExtractionError",
     "FernetCipher",
+    "KnownValuesRecognizer",
     "MaskSession",
     "MaskedBatch",
     "Masker",
     "MemoryVault",
     "Policy",
     "PolicyError",
+    "Recognizer",
     "RedisVault",
+    "RegexRecognizer",
     "RowLimitExceeded",
     "SQLAlchemyVault",
     "SQLGuardError",
     "SQLiteVault",
+    "ScanFinding",
     "SchemaDriftError",
     "SourceAdapter",
     "TokenRecord",
@@ -64,6 +76,8 @@ __all__ = [
     "Vault",
     "VaultError",
     "__version__",
+    "known_values",
+    "locale_pack",
     "transforms",
     "vault_ddl",
 ]
