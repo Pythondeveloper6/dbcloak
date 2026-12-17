@@ -2,6 +2,18 @@
 
 All notable changes to `dbcloak` are documented in this file.
 
+## [0.2.0.dev0] - Unreleased (`release/v0.2.0`)
+
+### Added
+- **Python 3.10 support** (`requires-python = ">=3.10"`).
+- **Shared multi-host vaults:** `SQLAlchemyVault`, `DBAPIVault`, encrypted `RedisVault` (optional `dbcloak[redis]` extra), `AESGCMCipher` (native AES-256-GCM AAD), and `vault_ddl()` for DBA-managed schemas.
+- **Unresolved & damaged token handling:** `unresolved="keep" | "placeholder" | "raise"`, `AuditEvent.unresolved_tokens` & `repaired_tokens`, `session.find_tokens()`, opt-in conservative `repair_near_miss=True`, and `block_urls=True` to prevent Markdown-image/URL exfiltration.
+- **Output-side leak scan & faster `leak_guard`:** `session.scan(text)` returning PII-free `ScanFinding`s, plus incremental session-level leak-guard caching.
+- **Dictionary-seeded free-text & user prompt masking:** pluggable `Recognizer` protocol, `known_values()` dictionary recognizer, `locale_pack("us"|"uk"|"eu"|"global")`, `t.scrub_text(recognizers=...)`, and `session.mask_text()`.
+- **DB-metadata policy checks & Policy-as-Data:** `policy.validate_database(engine, tables)` (including SQL Server Always Encrypted `sys.columns` inspection), `Policy.scaffold()`, `to_dict()` / `from_dict()` / `to_json()` / `from_json()`, `policy.report()`, and `policy.fingerprint()`.
+- **Token-fidelity test harness:** `fidelity_check()` & `FidelityReport` in `dbcloak.testing`.
+- **Centralized agent-loop helpers & error sanitization:** `masker.register_tool()`, `session.unmask_tool_call()`, `session.mask_tool_result()`, and `cloak_tool(..., sanitize_errors=True)` (`SanitizedToolError`, OWASP LLM02).
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

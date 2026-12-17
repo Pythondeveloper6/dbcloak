@@ -9,6 +9,7 @@ uv run python examples/03_masked_history_and_permissions.py
 uv run python examples/04_streaming_and_tool_calls.py
 uv run python examples/05_django_orm.py
 uv run python examples/06_sql_guard_and_mcp_tool.py
+uv run python examples/07_v02_production_features.py
 ```
 
 ## 1. Quickstart: Plain Dicts / Raw SQL (`01_quickstart_dicts.py`)
@@ -28,3 +29,6 @@ Uses `CaptureQueriesContext` to prove that `s.mask(Account.objects.filter(...))`
 
 ## 6. SQL AST Guard & MCP Agent Tool Loop (`06_sql_guard_and_mcp_tool.py`)
 Demonstrates `policy.check_sql(...)` blocking `SELECT *`, `SELECT ssn AS status`, `HEX(ssn)`, CTE leaks, and `DELETE`, paired with `@s.cloak_tool(...)` running a safe multi-step agent loop with automatic detokenization on entry and masking on return.
+
+## 7. v0.2 Production Features (`07_v02_production_features.py`)
+Showcases `AESGCMCipher` + `SQLAlchemyVault` + `vault_ddl()`, dictionary-seeded `known_values` + `locale_pack("uk")`, `session.mask_text()` for user prompts, `masker.register_tool` centralized tool loops, `block_urls=True`, `session.scan()`, `policy.report()` / `fingerprint()`, and `fidelity_check()`.

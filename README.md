@@ -13,7 +13,7 @@
 [![Docs](https://github.com/Pythondeveloper6/dbcloak/actions/workflows/docs.yml/badge.svg)](https://pythondeveloper6.github.io/dbcloak/)
 [![PyPI](https://img.shields.io/pypi/v/dbcloak.svg)](https://pypi.org/project/dbcloak/)
 [![Downloads](https://api.pepy.tech/personalized-badge/dbcloak?period=TOTAL&units=NONE&left_text=Downloads&right_color=BLUE)](https://pepy.tech/projects/dbcloak)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Zero Core Dependencies](https://img.shields.io/badge/core%20dependencies-0-brightgreen.svg)](pyproject.toml)
 
@@ -101,9 +101,10 @@ Optional extras (only install what you use):
 
 ```bash
 pip install "dbcloak[sql]"         # SQL AST Guard via sqlglot (policy.check_sql)
-pip install "dbcloak[crypto]"      # FernetCipher for encrypted SQLiteVault
+pip install "dbcloak[crypto]"      # AESGCMCipher & FernetCipher for encrypted vaults
+pip install "dbcloak[redis]"       # Encrypted RedisVault (multi-worker TTL)
 pip install "dbcloak[django]"      # Django ORM adapter
-pip install "dbcloak[sqlalchemy]"  # SQLAlchemy 2.0 adapter
+pip install "dbcloak[sqlalchemy]"  # SQLAlchemy 2.0 adapter & SQLAlchemyVault
 pip install "dbcloak[pydantic]"    # Pydantic v2 adapter
 ```
 
@@ -256,6 +257,7 @@ uv run python examples/03_masked_history_and_permissions.py
 uv run python examples/04_streaming_and_tool_calls.py
 uv run python examples/05_django_orm.py
 uv run python examples/06_sql_guard_and_mcp_tool.py
+uv run python examples/07_v02_production_features.py
 ```
 
 ---
