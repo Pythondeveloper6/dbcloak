@@ -28,6 +28,14 @@
 
 ## Cutting a Release
 
+### Automatic release on merge to `main` (recommended)
+1. Bump `__version__` in `src/dbcloak/__init__.py` and document changes in `CHANGELOG.md`.
+2. Merge to `main`. Once `CI` succeeds on `main`, `.github/workflows/release.yml` automatically:
+   - Checks that the bumped version is not yet on PyPI (`dev`/`rc`/`a`/`b` versions publish to TestPyPI only; final versions publish to **TestPyPI** then **PyPI**).
+   - Creates the `v<version>` GitHub Release with wheel + sdist attached.
+   - *(Commits to `main` that do not bump `__version__` skip publishing cleanly.)*
+
+### Manual tag release (alternative)
 1. Update `__version__` in `src/dbcloak/__init__.py` and document changes in `CHANGELOG.md`.
 2. Run local gates:
    ```bash
@@ -40,9 +48,9 @@
    uv run --no-project python scripts/verify_wheel.py dist/*.whl --python 3.11
    ```
 3. Commit and push to `main`, wait for CI + Docs to go green.
-4. Tag and push *(optional: tag `v0.1.0rc1` first to dry-run TestPyPI only; `release.yml` skips PyPI for `dev`/`rc` tags)*:
+4. Tag and push *(optional: tag `v0.1.0rc1` first to dry-run TestPyPI only; `release.yml` skips PyPI for prerelease versions)*:
    ```bash
    git tag -a v0.1.0 -m "Release v0.1.0"
    git push origin v0.1.0
    ```
-5. Approve the `pypi` environment deployment in GitHub Actions and verify the release on `https://pypi.org/project/dbcloak/`.
+5. Verify the release on `https://pypi.org/project/dbcloak/`.

@@ -1,10 +1,18 @@
 name: Release
 
 on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   push:
     tags:
       - "v*"
   workflow_dispatch:
+
+concurrency:
+  group: dbcloak-release
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -12,10 +20,23 @@ permissions:
 jobs:
   build:
     name: Build and verify distributions
+    if: >-
+      github.event_name != 'workflow_run' || (
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      target_sha: ${{ steps.meta.outputs.target_sha }}
+      should_publish_testpypi: ${{ steps.authorize.outputs.publish_testpypi }}
+      should_publish_pypi: ${{ steps.authorize.outputs.publish_pypi }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
           fetch-depth: 0
 
@@ -25,16 +46,80 @@ jobs:
           enable-cache: false
           python-version: "3.13"
 
-      - name: Verify tag matches package version
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Resolve package version
+        id: meta
         run: |
-          tag="${GITHUB_REF_NAME#v}"
           packaged=$(uv run --no-project --with . python -c "import dbcloak; print(dbcloak.__version__)")
-          echo "tag=$tag packaged=$packaged"
-          if [ "$tag" != "$packaged" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match dbcloak.__version__ ($packaged)"
-            exit 1
+          echo "packaged=$packaged"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF_NAME#v}"
+            echo "tag=$tag"
+            if [ "$tag" != "$packaged" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match dbcloak.__version__ ($packaged)"
+              exit 1
+            fi
           fi
+          sha=$(git rev-parse HEAD)
+          echo "version=$packaged" >> "$GITHUB_OUTPUT"
+          echo "target_sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether version is new
+        id: authorize
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+        with:
+          script: |
+            const version = process.env.VERSION;
+            const eventName = process.env.EVENT_NAME;
+            core.setOutput('publish_testpypi', 'false');
+            core.setOutput('publish_pypi', 'false');
+
+            if (eventName === 'workflow_dispatch') {
+              core.notice('Manual workflow_dispatch run: build/verify only.');
+              return;
+            }
+
+            const isPrerelease = /(a|b|rc|\.?dev)[0-9]*$/i.test(version);
+            const tag = `v${version}`;
+
+            const pypiRes = await fetch(`https://pypi.org/pypi/dbcloak/${encodeURIComponent(version)}/json`, {
+              signal: AbortSignal.timeout(15000),
+            });
+            const onPyPI = pypiRes.ok;
+            if (!onPyPI && pypiRes.status !== 404) {
+              throw new Error(`PyPI lookup failed with HTTP ${pypiRes.status}`);
+            }
+
+            const testRes = await fetch(`https://test.pypi.org/pypi/dbcloak/${encodeURIComponent(version)}/json`, {
+              signal: AbortSignal.timeout(15000),
+            });
+            const onTestPyPI = testRes.ok;
+            if (!onTestPyPI && testRes.status !== 404) {
+              throw new Error(`TestPyPI lookup failed with HTTP ${testRes.status}`);
+            }
+
+            if (eventName === 'workflow_run') {
+              // On merge/push to main, publish automatically only when this version is not yet released.
+              if (onPyPI) {
+                core.notice(`dbcloak ${version} is already published on PyPI; skipping auto-publish.`);
+                return;
+              }
+              const {owner, repo} = context.repo;
+              try {
+                await github.rest.git.getRef({owner, repo, ref: `tags/${tag}`});
+                if (onTestPyPI) {
+                  core.notice(`Tag ${tag} already exists and ${version} is on TestPyPI; skipping auto-publish.`);
+                  return;
+                }
+              } catch (err) {
+                if (err.status !== 404) throw err;
+              }
+            }
+
+            core.setOutput('publish_testpypi', onTestPyPI ? 'false' : 'true');
+            core.setOutput('publish_pypi', (!onPyPI && !isPrerelease) ? 'true' : 'false');
 
       - name: Build
         run: uv build
@@ -55,7 +140,7 @@ jobs:
     name: Publish to TestPyPI
     needs: build
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
+    if: needs.build.outputs.should_publish_testpypi == 'true'
     environment:
       name: testpypi
       url: https://test.pypi.org/p/dbcloak
@@ -73,9 +158,12 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: publish-testpypi
+    needs: [build, publish-testpypi]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, 'dev') && !contains(github.ref_name, 'rc')
+    if: >-
+      !cancelled() &&
+      needs.build.outputs.should_publish_pypi == 'true' &&
+      (needs.publish-testpypi.result == 'success' || needs.publish-testpypi.result == 'skipped')
     environment:
       name: pypi
       url: https://pypi.org/p/dbcloak
@@ -90,9 +178,12 @@ jobs:
 
   github-release:
     name: Create GitHub Release
-    needs: publish-pypi
+    needs: [build, publish-pypi]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, 'dev') && !contains(github.ref_name, 'rc')
+    if: >-
+      !cancelled() &&
+      needs.build.outputs.should_publish_pypi == 'true' &&
+      needs.publish-pypi.result == 'success'
     permissions:
       contents: write
     steps:
@@ -103,8 +194,16 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TARGET_SHA: ${{ needs.build.outputs.target_sha }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          tag="v${VERSION}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub Release $tag already exists."
+            exit 0
+          fi
+          gh release create "$tag" dist/* \
             --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" \
-            --notes "See CHANGELOG.md for what changed in this release."
+            --target "$TARGET_SHA" \
+            --title "$tag" \
+            --notes "See [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TARGET_SHA/CHANGELOG.md) for what changed in this release."
