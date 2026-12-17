@@ -7,12 +7,21 @@ import hashlib
 import hmac
 import json
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from typing import Any
 
 from dbcloak.exceptions import VaultError
 from dbcloak.types import Cipher, TokenRecord
-from dbcloak.vault import _aad, _new_token, _PlaintextCipher, decode_value, encode_value
+from dbcloak.vault import (
+    _aad,
+    _Item,
+    _max_sequences,
+    _new_token,
+    _PlaintextCipher,
+    decode_value,
+    encode_value,
+)
 
 
 def _text(value: bytes | str) -> str:
@@ -97,12 +106,45 @@ class RedisVault:
         token_factory: Callable[[], str],
         metadata: Mapping[str, Any] | None = None,
     ) -> str:
+        item = (namespace, canonical_key, raw_value, value_type, metadata)
+        return self.get_or_create_tokens(
+            session_id=session_id,
+            tenant_id=tenant_id,
+            items=[item],
+            token_factory=lambda _: token_factory(),
+        )[namespace, canonical_key]
+
+    def get_or_create_tokens(
+        self,
+        *,
+        session_id: str,
+        tenant_id: str | None,
+        items: Sequence[_Item],
+        token_factory: Callable[[str], str],
+    ) -> dict[tuple[str, str], str]:
+        if not items:
+            return {}
         keys = self._keys(tenant_id, session_id)
         meta, lookup, tokens = keys
         lookup_aad = _aad(tenant_id, session_id, "lookup_key")
-        codec, encoded = encode_value(raw_value)
+        payloads: dict[tuple[str, str], bytes] = {}
+        for namespace, canonical_key, raw_value, value_type, metadata in items:
+            codec, encoded = encode_value(raw_value)
+            payloads.setdefault(
+                (namespace, canonical_key),
+                json.dumps(
+                    {
+                        "namespace": namespace,
+                        "value_type": value_type,
+                        "codec": codec,
+                        "value": encoded,
+                        "metadata": dict(metadata or {}),
+                    },
+                    ensure_ascii=False,
+                ).encode(),
+            )
 
-        def write(pipe: Any) -> str:
+        def write(pipe: Any) -> dict[tuple[str, str], str]:
             sealed_key = pipe.hget(meta, "lookup_key")
             if sealed_key is None:
                 lookup_key = secrets.token_bytes(32)
@@ -110,34 +152,53 @@ class RedisVault:
                 lookup_key = self._open(sealed_key, lookup_aad)
                 if len(lookup_key) != 32:
                     raise VaultError("invalid vault lookup key")
-            field = hmac.digest(lookup_key, _aad(namespace, canonical_key), "sha256").hex()
-            existing = pipe.hget(lookup, field)
-            if existing is not None:
-                return _text(existing)
+            fields = {
+                hmac.digest(lookup_key, _aad(*item), "sha256").hex(): item for item in payloads
+            }
+            found: dict[tuple[str, str], str] = {}
+            missing: dict[str, tuple[str, str]] = {}
+            for (field, item), existing in zip(
+                fields.items(), pipe.hmget(lookup, list(fields)), strict=True
+            ):
+                if existing is None:
+                    missing[field] = item
+                else:
+                    found[item] = _text(existing)
+            if not missing:
+                return found
 
-            token = _new_token(
-                token_factory, lambda candidate: bool(pipe.hexists(tokens, candidate))
-            )
-            payload = json.dumps(
-                {
-                    "namespace": namespace,
-                    "value_type": value_type,
-                    "codec": codec,
-                    "value": encoded,
-                    "metadata": dict(metadata or {}),
-                },
-                ensure_ascii=False,
-            ).encode()
-            ciphertext = self._seal(payload, _aad(tenant_id, session_id, token))
+            used: set[str] = set()
+            issued: list[str] = []
+            for namespace, _ in missing.values():
+                token = _new_token(partial(token_factory, namespace), used.__contains__)
+                used.add(token)
+                issued.append(token)
+            clashes = [value is not None for value in pipe.hmget(tokens, issued)]
+            if any(clashes):
+                taken = {_text(token) for token in pipe.hkeys(tokens)}
+                for i, (namespace, _) in enumerate(missing.values()):
+                    if clashes[i]:
+                        issued[i] = _new_token(
+                            partial(token_factory, namespace), lambda t: t in used or t in taken
+                        )
+                        used.add(issued[i])
+
+            created = dict(zip(missing.values(), issued, strict=True))
+            sealed = {
+                token: self._seal(payloads[item], _aad(tenant_id, session_id, token))
+                for item, token in created.items()
+            }
             pipe.multi()
             if sealed_key is None:
                 pipe.hset(meta, "lookup_key", self._seal(lookup_key, lookup_aad))
-            pipe.hset(lookup, field, token)
-            pipe.hset(tokens, token, ciphertext)
+            pipe.hset(lookup, mapping=dict(zip(missing, issued, strict=True)))
+            pipe.hset(tokens, mapping=sealed)
             self._expire(pipe, keys)
-            return token
+            return {**found, **created}
 
-        result: str = self._client.transaction(write, *keys, value_from_callable=True)
+        result: dict[tuple[str, str], str] = self._client.transaction(
+            write, *keys, value_from_callable=True
+        )
         return result
 
     def _record(
@@ -164,6 +225,23 @@ class RedisVault:
         if ciphertext is None:
             return None
         return self._record(tenant_id, session_id, token, ciphertext)
+
+    def resolve_tokens(
+        self, *, session_id: str, tenant_id: str | None, tokens: Sequence[str]
+    ) -> dict[str, TokenRecord]:
+        unique = list(dict.fromkeys(tokens))
+        if not unique:
+            return {}
+        _, _, key = self._keys(tenant_id, session_id)
+        return {
+            token: self._record(tenant_id, session_id, token, ciphertext)
+            for token, ciphertext in zip(unique, self._client.hmget(key, unique), strict=True)
+            if ciphertext is not None
+        }
+
+    def max_sequences(self, *, session_id: str, tenant_id: str | None) -> dict[str, int]:
+        _, _, key = self._keys(tenant_id, session_id)
+        return _max_sequences(_text(token) for token in self._client.hkeys(key))
 
     def list_records(self, *, session_id: str, tenant_id: str | None) -> list[TokenRecord]:
         _, _, tokens = self._keys(tenant_id, session_id)

@@ -11,7 +11,14 @@ from cryptography.fernet import Fernet
 from dbcloak import Masker, Policy, VaultError
 from dbcloak import transforms as t
 from dbcloak.exceptions import RowLimitExceeded, UnmappedFieldError
-from dbcloak.vault import AESGCMCipher, FernetCipher, _aad
+from dbcloak.vault import (
+    AESGCMCipher,
+    FernetCipher,
+    MemoryVault,
+    SQLiteVault,
+    _aad,
+    vault_ddl,
+)
 from test_vault_sql import ROW, _mask, _session
 from test_vault_sql import make_vault as make_vault
 
@@ -95,6 +102,119 @@ def test_rewrap_rolls_back_with_legacy_payload(make_vault):
 
     assert _mask(_session(vault)) == token
     assert _session(vault).unmask(token) == ROW["v"]
+
+
+def _count(path, table):
+    with closing(sqlite3.connect(path)) as conn:
+        return conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+
+
+@pytest.mark.parametrize(("by", "survivors"), [("last_used_at", 1), ("created_at", 0)])
+def test_purge_by(make_vault, monkeypatch, by, survivors):
+    clock = [100.0]
+    monkeypatch.setattr("dbcloak.vault_sql.time.time", lambda: clock[0])
+    vault = make_vault()
+    session = _session(vault)
+    _mask(session)
+    clock[0] = 150.0
+    _mask(session, {"v": "bob@example.com"})
+    clock[0] = 160.0
+
+    assert vault.purge(older_than=30, by=by) == 1 - survivors
+    assert _count(make_vault.path, "dbcloak_sessions") == survivors
+    assert _count(make_vault.path, "dbcloak_tokens") == 2 * survivors
+
+
+def test_purge_keeps_same_session_id_in_another_tenant(make_vault, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("dbcloak.vault_sql.time.time", lambda: clock[0])
+    vault = make_vault()
+    _mask(_session(vault, tenant="old"))
+    clock[0] = 150.0
+    token = _mask(_session(vault, tenant="fresh"))
+    clock[0] = 160.0
+
+    assert vault.purge(older_than=30) == 1
+    assert _session(vault, tenant="fresh").unmask(token) == ROW["v"]
+
+
+def test_purge_rejects_unknown_column(make_vault):
+    with pytest.raises(ValueError, match="by must be"):
+        make_vault().purge(older_than=1, by="nonce")
+
+
+def test_tables_without_last_used_at_keep_working(make_vault, monkeypatch):
+    with closing(sqlite3.connect(make_vault.path)) as conn:
+        conn.executescript(vault_ddl().replace("    last_used_at DOUBLE PRECISION,\n", ""))
+    clock = [100.0]
+    monkeypatch.setattr("dbcloak.vault_sql.time.time", lambda: clock[0])
+    vault = make_vault()
+    token = _mask(_session(vault))
+    assert _mask(_session(vault)) == token
+    assert _session(vault).unmask(token) == ROW["v"]
+    clock[0] = 160.0
+    assert vault.purge(older_than=30) == 1
+
+
+def test_rows_with_null_last_used_at_fall_back_to_created_at(make_vault, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("dbcloak.vault_sql.time.time", lambda: clock[0])
+    vault = make_vault()
+    _mask(_session(vault))
+    with closing(sqlite3.connect(make_vault.path)) as conn, conn:
+        conn.execute("UPDATE dbcloak_sessions SET last_used_at = NULL")
+    assert vault.purge(older_than=30) == 0
+    clock[0] = 160.0
+    assert vault.purge(older_than=30) == 1
+
+
+def test_rewrap_in_batches(make_vault):
+    vault = make_vault()
+    scope = {"session_id": "c1", "tenant_id": "t1"}
+    counter = iter(range(1, 100))
+    created = vault.get_or_create_tokens(
+        **scope,
+        items=[("email", f"k{i}", f"v{i}", "str", None) for i in range(37)],
+        token_factory=lambda ns: f"[[{ns}-abcd-{next(counter)}]]",
+    )
+    new_cipher = AESGCMCipher(AESGCMCipher.generate_key())
+
+    assert vault.rewrap(new_cipher, batch_size=10) == 38
+    records = make_vault(cipher=new_cipher).resolve_tokens(**scope, tokens=list(created.values()))
+    assert {r.raw_value for r in records.values()} == {f"v{i}" for i in range(37)}
+
+
+@pytest.mark.parametrize("batch_size", [0, -1, True])
+def test_rewrap_rejects_invalid_batch_size(make_vault, batch_size):
+    with pytest.raises(ValueError, match="batch_size"):
+        make_vault().rewrap(AESGCMCipher(AESGCMCipher.generate_key()), batch_size=batch_size)
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_local_vault_batch_methods(kind, tmp_path):
+    vault = (
+        MemoryVault() if kind == "memory" else SQLiteVault(tmp_path / "v.db", allow_plaintext=True)
+    )
+    scope = {"session_id": "s", "tenant_id": None}
+    items = [("email", "a", "A", "str", None), ("person", "b", "B", "str", None)]
+    seq = {"email": 7, "person": 3}
+    created = vault.get_or_create_tokens(
+        **scope, items=items, token_factory=lambda ns: f"[[{ns}-abcd-{seq[ns]}]]"
+    )
+    assert created == {("email", "a"): "[[email-abcd-7]]", ("person", "b"): "[[person-abcd-3]]"}
+    again = vault.get_or_create_tokens(
+        **scope, items=items, token_factory=lambda ns: pytest.fail("issued")
+    )
+    assert again == created
+    records = vault.resolve_tokens(**scope, tokens=[*created.values(), "[[email-abcd-999]]"])
+    assert {t: r.raw_value for t, r in records.items()} == {
+        "[[email-abcd-7]]": "A",
+        "[[person-abcd-3]]": "B",
+    }
+    assert vault.max_sequences(**scope) == {"email": 7, "person": 3}
+    assert vault.max_sequences(session_id="other", tenant_id=None) == {}
+    if isinstance(vault, SQLiteVault):
+        vault.close()
 
 
 class Frame:

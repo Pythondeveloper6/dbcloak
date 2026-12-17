@@ -26,5 +26,8 @@
 
 - [Getting Started](getting-started.md)
 - [ORM & Raw SQL Adapters](adapters.md)
+- [SQL Guard & MCP Agents](sql-and-agents.md)
 - [Masked History & Vaults](vaults.md)
+- [Examples](examples.md)
 - [Threat Model](threat-model.md)
+- [Going to Production](production.md)

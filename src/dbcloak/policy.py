@@ -10,6 +10,7 @@ from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from dbcloak.exceptions import PolicyError, SchemaDriftError
+from dbcloak.recognizers import Recognizer, locale_pack
 from dbcloak.transforms import (
     DropTransform,
     KeepTransform,
@@ -87,7 +88,22 @@ def _serial_name(source: SourceKey) -> str:
     return source_name(source)
 
 
-def _rule_from_dict(data: Any, where: str) -> Any:
+def _recognizer_from_dict(data: Any, registry: Mapping[str, Recognizer], where: str) -> Recognizer:
+    if not isinstance(data, Mapping):
+        raise PolicyError(f"invalid recognizer descriptor for {where}")
+    kind, name = data.get("kind"), data.get("name")
+    if isinstance(name, str) and name in registry:
+        return registry[name]
+    if kind == "locale":
+        return locale_pack(data["locale"])
+    if isinstance(name, str):
+        hint = f"pass from_dict(..., recognizers={{{name!r}: recognizer}})"
+    else:
+        hint = "name the recognizer and pass it to from_dict(..., recognizers=...)"
+    raise PolicyError(f"cannot restore {kind!r} recognizer for {where}: {hint}")
+
+
+def _rule_from_dict(data: Any, where: str, registry: Mapping[str, Recognizer]) -> Any:
     kind = data.get("type") if isinstance(data, Mapping) else None
     try:
         if kind == "keep":
@@ -109,11 +125,14 @@ def _rule_from_dict(data: Any, where: str) -> Any:
                 if regex.match(""):
                     raise PolicyError(f"scrub_text pattern for {where} matches the empty string")
                 patterns.append((item["namespace"], regex))
-            return ScrubTextTransform(tuple(patterns))
+            recognizers = tuple(
+                _recognizer_from_dict(item, registry, where) for item in data.get("recognizers", ())
+            )
+            return ScrubTextTransform(tuple(patterns), recognizers)
         elif kind == "json":
             fields = data["fields"]
             if isinstance(fields, Mapping):
-                return {k: _rule_from_dict(v, f"{where}.{k}") for k, v in fields.items()}
+                return {k: _rule_from_dict(v, f"{where}.{k}", registry) for k, v in fields.items()}
     except (KeyError, TypeError, ValueError, re.error) as exc:
         raise PolicyError(f"invalid {kind} rule for {where}: {exc!r}") from exc
     raise PolicyError(f"invalid rule for {where}: {data!r}")
@@ -350,6 +369,7 @@ class Policy:
         reader: MetadataReader | None = None,
         encrypted_columns: Mapping[SourceKey, Iterable[str]] | None = None,
         allow_encrypted_keep: Mapping[SourceKey, Iterable[str]] | None = None,
+        column_map: Mapping[SourceKey, Mapping[str, str]] | None = None,
     ) -> None:
         """Fail if live table columns and policy rules have drifted apart."""
         from dbcloak.metadata import validate_database
@@ -361,6 +381,7 @@ class Policy:
             reader=reader,
             encrypted_columns=encrypted_columns,
             allow_encrypted_keep=allow_encrypted_keep,
+            column_map=column_map,
         )
 
     @classmethod
@@ -397,15 +418,24 @@ class Policy:
             if kind is NestedTransform:
                 return {"type": "nested", "source": _serial_name(self.resolve_source(rule.source))}
             if kind is ScrubTextTransform:
-                if rule.recognizers:
-                    raise PolicyError(f"rule for {where} uses recognizers, which are not data")
-                return {
+                scrubbed: dict[str, Any] = {
                     "type": "scrub_text",
                     "patterns": [
                         {"namespace": ns, "pattern": rx.pattern, "flags": rx.flags}
                         for ns, rx in rule.patterns
                     ],
                 }
+                if rule.recognizers:
+                    descriptions = []
+                    for rec in rule.recognizers:
+                        describe = getattr(rec, "describe", None)
+                        descriptions.append(
+                            describe()
+                            if callable(describe)
+                            else {"kind": "custom", "type": type(rec).__qualname__}
+                        )
+                    scrubbed["recognizers"] = descriptions
+                return scrubbed
             raise PolicyError(f"rule for {where} ({kind.__name__}) cannot be serialized")
 
         sources: dict[str, Any] = {}
@@ -417,16 +447,21 @@ class Policy:
         return {"unmapped": self.unmapped, "sources": sources}
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> Policy:
+    def from_dict(
+        cls, data: Mapping[str, Any], *, recognizers: Mapping[str, Recognizer] | None = None
+    ) -> Policy:
         """Build a policy from the output of to_dict()."""
         sources = data.get("sources") if isinstance(data, Mapping) else None
         if not isinstance(sources, Mapping) or set(data) - {"unmapped", "sources"}:
             raise PolicyError("policy data must have 'sources' and, optionally, 'unmapped'")
+        registry = recognizers or {}
         rules: dict[SourceKey, dict[str, Any]] = {}
         for name, fields in sources.items():
             if not isinstance(fields, Mapping):
                 raise PolicyError(f"rules for source {name!r} must be an object")
-            rules[name] = {k: _rule_from_dict(v, f"{name}.{k}") for k, v in fields.items()}
+            rules[name] = {
+                k: _rule_from_dict(v, f"{name}.{k}", registry) for k, v in fields.items()
+            }
         return cls(rules, unmapped=data.get("unmapped", "error"))
 
     def to_json(self) -> str:

@@ -1,4 +1,5 @@
 import re
+import time
 
 import pytest
 
@@ -147,3 +148,52 @@ def test_mask_text_user_prompt_roundtrip_with_tool_args() -> None:
 
         # And unmask restores the final answer
         assert s.unmask(f"{tokens[0]} is on track.") == "Alex Smith is on track."
+
+
+def test_known_values_canonical_spelling() -> None:
+    recognizer = known_values(["Alex Smith"], aliases={"Lex": "Alex Smith", "al": "Alex Smith"})
+    assert recognizer.find_canonical("alex smith, ALEX SMITH, Lex, AL") == [
+        (0, 10, "person", "Alex Smith"),
+        (12, 22, "person", "Alex Smith"),
+        (24, 27, "person", "Alex Smith"),
+        (29, 31, "person", "Alex Smith"),
+    ]
+
+
+def test_known_values_unicode_case_equivalence() -> None:
+    recognizer = known_values(["Ivy", "ΐρις", "Straße", "Strasse"])
+    assert recognizer.find_canonical("ıvy ΐρις STRAẞE STRASSE") == [
+        (0, 3, "person", "Ivy"),
+        (4, 8, "person", "ΐρις"),
+        (9, 15, "person", "Straße"),
+        (16, 23, "person", "Strasse"),
+    ]
+
+
+def test_known_values_ttl_and_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 10.0
+    monkeypatch.setattr("dbcloak.recognizers.time.monotonic", lambda: now)
+    values = ["Alex"]
+    recognizer = known_values(lambda: values, ttl=5)
+    assert recognizer.find("Alex") == [(0, 4, "person")]
+    values[:] = ["Maya"]
+    now += 4
+    assert recognizer.find("Alex") == [(0, 4, "person")]
+    now += 1
+    assert recognizer.find("Alex Maya") == [(5, 9, "person")]
+    values[:] = ["Lex"]
+    recognizer.reload()
+    assert recognizer.find("Maya Lex") == [(5, 8, "person")]
+
+
+def test_known_values_large_vocabulary() -> None:
+    recognizer = known_values(f"Person {index:04d}" for index in range(5_000))
+    text = "Unrelated text. " * 1_250 + "PERSON 4999"
+    start = time.perf_counter()
+    assert recognizer.find_canonical(text) == [(20_000, 20_011, "person", "Person 4999")]
+    assert time.perf_counter() - start < 0.5
+
+
+def test_known_values_mixed_case_overlapping_prefix() -> None:
+    recognizer = known_values(["albatross", "alex", "Alex Smith"])
+    assert recognizer.find_canonical("Alex Smith") == [(0, 10, "person", "Alex Smith")]

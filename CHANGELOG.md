@@ -2,6 +2,23 @@
 
 All notable changes to `dbcloak` are documented in this file.
 
+## [0.3.0] - 2026-12-17
+
+### Performance & Vault Scaling
+- **Batch vault protocol (`get_or_create_tokens`, `resolve_tokens`, `max_sequences`) + in-session key caching:**
+  - Masking a batch of 161 tokens now issues <= 10 SQL statements (down from 807), repeating the same batch on the same session issues 0 statements, and adding a token on a resumed session issues O(1) constant statements without probing `1..N`.
+  - `unmask()`, `unmask_many()`, and `unmask_data()` resolve all unique tokens (plus near-miss repair candidates) in **1 SQL `IN` query** instead of 1 query per token.
+- **Removed process-wide `RLock` on pooled `SQLAlchemyVault` connections** (keeping locking only for `StaticPool` and single-connection `DBAPIVault`).
+- **Improved `purge()` & `rewrap()`:** added `last_used_at` column tracking with `purge(..., by="last_used_at" | "created_at")` using set-based SQL `DELETE`s, and batched `rewrap(..., batch_size=500)`.
+- **Dialect-aware `vault_ddl(dialect=...)`:** generates native column types for `"ansi"`, `"sqlite"`, `"postgresql"`, `"mysql"`, and `"mssql"` (`VARCHAR(MAX)`).
+- **Lowered `dbcloak[crypto]` bound** to `cryptography>=41.0`.
+
+### Free-Text, Policy, Streaming & Testing Enhancements
+- **Fast canonical `KnownValuesRecognizer`:** compiles to a single longest-first alternation regex (~29 ms for 5,000 names vs. 2.8 s), supports `aliases={...}`, `ttl`/`reload()`, and canonical spelling tokenization so `"alex smith"`, `"Alex Smith"`, and `"ALEX SMITH"` map to one shared token.
+- **Policy serialization & `fingerprint()` with recognizers:** `Policy.to_dict()`, `Policy.to_json()`, `Policy.fingerprint()`, and `Policy.report()` now describe recognizers cleanly instead of failing; `Policy.from_dict(..., recognizers={...})` reconstructs locale packs automatically and restores named recognizers.
+- **Expanded near-miss token repair & streaming parity:** `repair_near_miss=True` now repairs uppercase/mixed-case tokens, single missing brackets, single-bracket form, backslash-escaped brackets, and HTML-escaped brackets (strictly guarded by session vault lookup). Both `repair_near_miss` and `block_urls` now work in `unmask_stream()`, `aunmask_stream()`, and `unmask_many()`.
+- **Reshaped column mapping & fidelity improvements:** added `column_map` to `policy.validate_database()`, added `input_format="json"` and `altered_details` to `fidelity_check()`, clarified `scan()` scope in docstring, and added the [Going to Production](docs/production.md) guide.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added

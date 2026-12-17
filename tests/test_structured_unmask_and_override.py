@@ -16,10 +16,20 @@ class SpyVault(MemoryVault):
     def __init__(self):
         super().__init__()
         self.calls = Counter()
+        self.batch_calls = 0
 
     def resolve_token(self, *, session_id, tenant_id, token):
         self.calls[token] += 1
         return super().resolve_token(session_id=session_id, tenant_id=tenant_id, token=token)
+
+    def resolve_tokens(self, *, session_id, tenant_id, tokens):
+        self.batch_calls += 1
+        out = {}
+        for token in tokens:
+            record = self.resolve_token(session_id=session_id, tenant_id=tenant_id, token=token)
+            if record is not None:
+                out[token] = record
+        return out
 
 
 @pytest.fixture
@@ -100,8 +110,10 @@ def test_unmask_data_depth_limit(masked):
 def test_unmask_many_one_lookup_per_unique_token(masked, events, vault):
     session, id_token, email_token = masked
     vault.calls.clear()
+    vault.batch_calls = 0
     texts = [f"{i}: {email_token} is {id_token}, again {email_token}" for i in range(20)]
     assert session.unmask_many(texts) == [f"{i}: {EMAIL} is 42, again {EMAIL}" for i in range(20)]
+    assert vault.batch_calls == 1
     assert vault.calls == {id_token: 1, email_token: 1}
     (event,) = events
     assert event.event_type == "unmask"
@@ -111,7 +123,9 @@ def test_unmask_many_one_lookup_per_unique_token(masked, events, vault):
 def test_unmask_many_caches_misses(masked, events, vault):
     session = masked[0]
     vault.calls.clear()
+    vault.batch_calls = 0
     assert session.unmask_many([UNKNOWN] * 5) == [UNKNOWN] * 5
+    assert vault.batch_calls == 1
     assert vault.calls == {UNKNOWN: 1}
     assert events[-1].unresolved_tokens == 5
 

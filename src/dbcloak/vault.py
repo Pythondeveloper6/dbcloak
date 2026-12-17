@@ -13,17 +13,22 @@ import secrets
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from dbcloak.exceptions import VaultError
+from dbcloak.parser import TOKEN_RE
 from dbcloak.types import Cipher, TokenRecord
 
 _MAX_TOKEN_ATTEMPTS = 100_000
+
+# (namespace, canonical_key, raw_value, value_type, metadata)
+_Item = tuple[str, str, Any, str, Mapping[str, Any] | None]
 
 # Checked in order: bool before int, datetime before date.
 _CODECS: tuple[tuple[str, type, Callable[[Any], Any], Callable[[Any], Any]], ...] = (
@@ -75,6 +80,15 @@ def _new_token(token_factory: Callable[[], str], taken: Callable[[str], bool]) -
     raise VaultError("token factory did not produce an unused token")
 
 
+def _max_sequences(tokens: Iterable[str]) -> dict[str, int]:
+    """Highest ``seq`` per namespace among ``tokens``; strings that are not tokens are ignored."""
+    highest: dict[str, int] = {}
+    for token in tokens:
+        if match := TOKEN_RE.fullmatch(token):
+            highest[match[1]] = max(highest.get(match[1], 0), int(match[3]))
+    return highest
+
+
 @dataclass
 class _MemorySession:
     nonce: str | None = None
@@ -110,18 +124,51 @@ class MemoryVault:
         token_factory: Callable[[], str],
         metadata: Mapping[str, Any] | None = None,
     ) -> str:
+        item = (namespace, canonical_key, raw_value, value_type, metadata)
+        return self.get_or_create_tokens(
+            session_id=session_id,
+            tenant_id=tenant_id,
+            items=[item],
+            token_factory=lambda _: token_factory(),
+        )[namespace, canonical_key]
+
+    def get_or_create_tokens(
+        self,
+        *,
+        session_id: str,
+        tenant_id: str | None,
+        items: Sequence[_Item],
+        token_factory: Callable[[str], str],
+    ) -> dict[tuple[str, str], str]:
+        result: dict[tuple[str, str], str] = {}
         with self._lock:
             session = self._sessions.setdefault((tenant_id, session_id), _MemorySession())
-            key = (namespace, canonical_key)
-            existing = session.by_key.get(key)
-            if existing is not None:
-                return existing
-            token = _new_token(token_factory, session.by_token.__contains__)
-            session.by_token[token] = TokenRecord(
-                token, namespace, raw_value, value_type, dict(metadata or {})
-            )
-            session.by_key[key] = token
-            return token
+            for namespace, canonical_key, raw_value, value_type, metadata in items:
+                key = (namespace, canonical_key)
+                token = session.by_key.get(key)
+                if token is None:
+                    token = _new_token(
+                        partial(token_factory, namespace), session.by_token.__contains__
+                    )
+                    session.by_token[token] = TokenRecord(
+                        token, namespace, raw_value, value_type, dict(metadata or {})
+                    )
+                    session.by_key[key] = token
+                result[key] = token
+        return result
+
+    def resolve_tokens(
+        self, *, session_id: str, tenant_id: str | None, tokens: Sequence[str]
+    ) -> dict[str, TokenRecord]:
+        with self._lock:
+            session = self._sessions.get((tenant_id, session_id))
+            known = session.by_token if session else {}
+            return {token: known[token] for token in tokens if token in known}
+
+    def max_sequences(self, *, session_id: str, tenant_id: str | None) -> dict[str, int]:
+        with self._lock:
+            session = self._sessions.get((tenant_id, session_id))
+            return _max_sequences(session.by_token if session else ())
 
     def resolve_token(
         self, *, session_id: str, tenant_id: str | None, token: str
@@ -272,47 +319,79 @@ class SQLiteVault:
         token_factory: Callable[[], str],
         metadata: Mapping[str, Any] | None = None,
     ) -> str:
+        item = (namespace, canonical_key, raw_value, value_type, metadata)
+        return self.get_or_create_tokens(
+            session_id=session_id,
+            tenant_id=tenant_id,
+            items=[item],
+            token_factory=lambda _: token_factory(),
+        )[namespace, canonical_key]
+
+    def get_or_create_tokens(
+        self,
+        *,
+        session_id: str,
+        tenant_id: str | None,
+        items: Sequence[_Item],
+        token_factory: Callable[[str], str],
+    ) -> dict[tuple[str, str], str]:
         tenant = json.dumps(tenant_id)
-        encoded_type, encoded = encode_value(raw_value)
         with self._transaction() as conn:
             _, key = self._session_row(conn, tenant, session_id)
-            lookup = hmac.digest(key, _aad(namespace, canonical_key), "sha256")
-            row = conn.execute(
-                "SELECT token FROM dbcloak_tokens WHERE tenant = ? AND session = ? AND lookup = ?",
-                (tenant, session_id, lookup),
-            ).fetchone()
-            if row is not None:
-                return str(row[0])
-
-            def taken(candidate: str) -> bool:
-                return (
-                    conn.execute(
-                        "SELECT 1 FROM dbcloak_tokens"
-                        " WHERE tenant = ? AND session = ? AND token = ?",
-                        (tenant, session_id, candidate),
-                    ).fetchone()
-                    is not None
+            return {
+                (item[0], item[1]): self._get_or_create(
+                    conn, tenant, session_id, key, item, partial(token_factory, item[0])
                 )
+                for item in items
+            }
 
-            token = _new_token(token_factory, taken)
-            payload = json.dumps(
-                {
-                    "namespace": namespace,
-                    "value_type": value_type,
-                    "codec": encoded_type,
-                    "value": encoded,
-                    "metadata": dict(metadata or {}),
-                },
-                ensure_ascii=False,
-            ).encode()
-            aad = _aad(tenant, session_id, token)
-            ciphertext = self._cipher.encrypt(payload, associated_data=aad)
-            conn.execute(
-                "INSERT INTO dbcloak_tokens (tenant, session, lookup, token, payload)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (tenant, session_id, lookup, token, ciphertext),
+    def _get_or_create(
+        self,
+        conn: sqlite3.Connection,
+        tenant: str,
+        session_id: str,
+        key: bytes,
+        item: _Item,
+        token_factory: Callable[[], str],
+    ) -> str:
+        namespace, canonical_key, raw_value, value_type, metadata = item
+        encoded_type, encoded = encode_value(raw_value)
+        lookup = hmac.digest(key, _aad(namespace, canonical_key), "sha256")
+        row = conn.execute(
+            "SELECT token FROM dbcloak_tokens WHERE tenant = ? AND session = ? AND lookup = ?",
+            (tenant, session_id, lookup),
+        ).fetchone()
+        if row is not None:
+            return str(row[0])
+
+        def taken(candidate: str) -> bool:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM dbcloak_tokens WHERE tenant = ? AND session = ? AND token = ?",
+                    (tenant, session_id, candidate),
+                ).fetchone()
+                is not None
             )
-            return token
+
+        token = _new_token(token_factory, taken)
+        payload = json.dumps(
+            {
+                "namespace": namespace,
+                "value_type": value_type,
+                "codec": encoded_type,
+                "value": encoded,
+                "metadata": dict(metadata or {}),
+            },
+            ensure_ascii=False,
+        ).encode()
+        aad = _aad(tenant, session_id, token)
+        ciphertext = self._cipher.encrypt(payload, associated_data=aad)
+        conn.execute(
+            "INSERT INTO dbcloak_tokens (tenant, session, lookup, token, payload)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (tenant, session_id, lookup, token, ciphertext),
+        )
+        return token
 
     def _record(self, tenant: str, session: str, token: str, ciphertext: bytes) -> TokenRecord:
         data = json.loads(self._decrypt(ciphertext, _aad(tenant, session, token)))
@@ -334,6 +413,31 @@ class SQLiteVault:
                 (tenant, session_id, token),
             ).fetchone()
         return None if row is None else self._record(tenant, session_id, token, row[0])
+
+    def resolve_tokens(
+        self, *, session_id: str, tenant_id: str | None, tokens: Sequence[str]
+    ) -> dict[str, TokenRecord]:
+        tenant = json.dumps(tenant_id)
+        unique = list(dict.fromkeys(tokens))
+        rows: list[tuple[str, bytes]] = []
+        with self._transaction("DEFERRED") as conn:
+            for start in range(0, len(unique), 500):
+                chunk = unique[start : start + 500]
+                marks = ", ".join("?" * len(chunk))
+                rows += conn.execute(
+                    "SELECT token, payload FROM dbcloak_tokens"
+                    f" WHERE tenant = ? AND session = ? AND token IN ({marks})",
+                    (tenant, session_id, *chunk),
+                ).fetchall()
+        return {token: self._record(tenant, session_id, token, payload) for token, payload in rows}
+
+    def max_sequences(self, *, session_id: str, tenant_id: str | None) -> dict[str, int]:
+        with self._transaction("DEFERRED") as conn:
+            rows = conn.execute(
+                "SELECT token FROM dbcloak_tokens WHERE tenant = ? AND session = ?",
+                (json.dumps(tenant_id), session_id),
+            ).fetchall()
+        return _max_sequences(row[0] for row in rows)
 
     def list_records(self, *, session_id: str, tenant_id: str | None) -> list[TokenRecord]:
         tenant = json.dumps(tenant_id)
@@ -426,31 +530,51 @@ def _table_names(table_prefix: str, schema: str | None) -> tuple[str, str]:
     return f"{qualifier}{table_prefix}sessions", f"{qualifier}{table_prefix}tokens"
 
 
-def vault_ddl(*, table_prefix: str = "dbcloak_", schema: str | None = None) -> str:
+# (key, nonce, ciphertext/token text, timestamp) column types
+_DDL_TYPES = {
+    "ansi": ("VARCHAR(64)", "VARCHAR(255)", "TEXT", "DOUBLE PRECISION"),
+    "sqlite": ("TEXT", "TEXT", "TEXT", "REAL"),
+    "postgresql": ("VARCHAR(64)", "TEXT", "TEXT", "DOUBLE PRECISION"),
+    "mysql": ("VARCHAR(64)", "VARCHAR(255)", "LONGTEXT", "DOUBLE"),
+    "mssql": ("VARCHAR(64)", "NVARCHAR(255)", "VARCHAR(MAX)", "FLOAT(53)"),
+}
+
+
+def vault_ddl(
+    *,
+    table_prefix: str = "dbcloak_",
+    schema: str | None = None,
+    dialect: Literal["ansi", "sqlite", "postgresql", "mysql", "mssql"] = "ansi",
+) -> str:
     """``CREATE TABLE`` DDL for ``SQLAlchemyVault`` / ``DBAPIVault`` with ``create_tables=False``.
 
-    Ciphertexts are stored as base64 ``TEXT`` so the same DDL works on most databases; on MySQL
-    widen ``payload`` to ``LONGTEXT`` if single values can exceed ~48 KB. This is not the schema
-    of ``SQLiteVault``.
+    Ciphertexts and tokens are ASCII (base64 and token syntax), stored in the dialect's large text
+    type. The default ``"ansi"`` DDL works on most databases; pass the dialect for native types.
+    ``last_used_at`` is nullable, so it can be added to an existing sessions table with
+    ``ALTER TABLE``. This is not the schema of ``SQLiteVault``.
     """
+    if dialect not in _DDL_TYPES:
+        raise ValueError(f"dialect must be one of {sorted(_DDL_TYPES)}, got {dialect!r}")
+    key, nonce, text, number = _DDL_TYPES[dialect]
     sessions, tokens = _table_names(table_prefix, schema)
     return f"""CREATE TABLE {sessions} (
-    tenant VARCHAR(64) NOT NULL,
-    session VARCHAR(64) NOT NULL,
-    nonce VARCHAR(255),
-    lookup_key TEXT NOT NULL,
-    created_at DOUBLE PRECISION NOT NULL,
+    tenant {key} NOT NULL,
+    session {key} NOT NULL,
+    nonce {nonce},
+    lookup_key {text} NOT NULL,
+    created_at {number} NOT NULL,
+    last_used_at {number},
     PRIMARY KEY (tenant, session)
 );
 
 CREATE TABLE {tokens} (
-    tenant VARCHAR(64) NOT NULL,
-    session VARCHAR(64) NOT NULL,
-    lookup VARCHAR(64) NOT NULL,
-    token_hash VARCHAR(64) NOT NULL,
-    token TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at DOUBLE PRECISION NOT NULL,
+    tenant {key} NOT NULL,
+    session {key} NOT NULL,
+    lookup {key} NOT NULL,
+    token_hash {key} NOT NULL,
+    token {text} NOT NULL,
+    payload {text} NOT NULL,
+    created_at {number} NOT NULL,
     PRIMARY KEY (tenant, session, lookup),
     UNIQUE (tenant, session, token_hash)
 );

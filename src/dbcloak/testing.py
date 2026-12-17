@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from dbcloak.parser import find_tokens, repair_near_miss_tokens
+from dbcloak.parser import NEAR_MISS_RE, find_tokens, near_miss_body, repair_near_miss_tokens
 
 if TYPE_CHECKING:
     from dbcloak.session import MaskSession
@@ -22,6 +22,7 @@ class FidelityReport:
     invented: int
     runs: int
     per_prompt: Mapping[str, Mapping[str, int]]
+    altered_details: tuple[tuple[str, str], ...] = ()
 
     @property
     def fidelity_rate(self) -> float:
@@ -37,24 +38,33 @@ def fidelity_check(
     prompts: Sequence[str],
     runs: int = 1,
     max_rows: int = 1000,
+    input_format: Literal["markdown", "json"] = "markdown",
 ) -> FidelityReport:
     """Score distinct tokens per reply and aggregate repeated trials by prompt."""
     batch = session.mask(rows, source=source, max_rows=max_rows)
-    markdown = batch.to_markdown()
-    expected = set(find_tokens(markdown))
+    payload = batch.to_json() if input_format == "json" else batch.to_markdown()
+    expected = set(find_tokens(payload))
     totals = dict.fromkeys(("total_tokens", "intact", "altered", "dropped", "invented"), 0)
     per_prompt: dict[str, dict[str, int]] = {}
+
+    altered_details: list[tuple[str, str]] = []
 
     for prompt in prompts:
         counts = per_prompt.setdefault(prompt, dict.fromkeys(totals, 0))
         for _ in range(runs):
-            reply = call_model(session.prompt_hint(), f"{prompt}\n\n{markdown}")
+            reply = call_model(session.prompt_hint(), f"{prompt}\n\n{payload}")
             found = set(find_tokens(reply))
             intact = len(expected & found)
-            repaired, _ = repair_near_miss_tokens(
+            repaired, repair_count = repair_near_miss_tokens(
                 reply, lambda token, _: token if token in expected else None
             )
-            altered = len(expected.intersection(find_tokens(repaired))) - intact
+            altered_tokens = expected.intersection(find_tokens(repaired)) - found
+            if repair_count:
+                for match in NEAR_MISS_RE.finditer(reply):
+                    token = f"[[{near_miss_body(match)}]]"
+                    if token in altered_tokens:
+                        altered_details.append((token, match[0]))
+            altered = len(altered_tokens)
             trial = {
                 "total_tokens": len(expected),
                 "intact": intact,
@@ -74,4 +84,5 @@ def fidelity_check(
         invented=totals["invented"],
         runs=runs,
         per_prompt=per_prompt,
+        altered_details=tuple(altered_details),
     )

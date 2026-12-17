@@ -1,5 +1,6 @@
 """Tests for token fidelity, public tool errors, and named tool policies."""
 
+import json
 import sqlite3
 import traceback
 
@@ -55,6 +56,23 @@ def test_fidelity(
         invented,
     )
     assert report.fidelity_rate == intact / report.total_tokens
+
+
+def test_fidelity_json_altered_details(session: MaskSession) -> None:
+    expected: list[tuple[str, str]] = []
+
+    def model(system: str, message: str) -> str:
+        payload = json.loads(message.split("\n\n", 1)[1])
+        user, email = payload[0]["id"], payload[0]["email"]
+        damaged = f"[[ {email[2:-2]} ]]"
+        expected.append((email, damaged))
+        return json.dumps({"id": user, "email": damaged})
+
+    report = fidelity_check(
+        session, ROWS, source="users", call_model=model, prompts=["Copy"], input_format="json"
+    )
+    assert (report.intact, report.altered, report.dropped) == (1, 1, 0)
+    assert report.altered_details == tuple(expected)
 
 
 def test_fidelity_multiple_prompts_and_runs(session: MaskSession) -> None:

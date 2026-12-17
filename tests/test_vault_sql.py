@@ -200,16 +200,16 @@ def test_concurrent_duplicate_insert_rereads_winner(make_vault, monkeypatch) -> 
 
     calls = []
     for cls in (vault_sql._SQLAlchemyTx, vault_sql._DBAPITx):
-        original = cls.select
+        original = cls.select_in
 
-        def select(self, table, columns, where, order_by=None, _original=original):
-            if "lookup" in where:
+        def select_in(self, table, columns, where, column, values, _original=original):
+            if column == "lookup":
                 calls.append(1)
                 if len(calls) == 1:
                     return []
-            return _original(self, table, columns, where, order_by)
+            return _original(self, table, columns, where, column, values)
 
-        monkeypatch.setattr(cls, "select", select)
+        monkeypatch.setattr(cls, "select_in", select_in)
 
     assert vault.get_or_create_token(**args, token_factory=lambda: "loser") == winner
     assert len(calls) == 2
@@ -256,3 +256,159 @@ def test_dbapi_pyformat_and_format_placeholders() -> None:
     ]:
         _DBAPITx(cursor, {"tokens": "tt"}, style).select("tokens", ("x",), {"a": 1, "b": 2})
         assert cursor.call == expected
+
+
+def _items(count, start=0):
+    return [("email", f"k{i}", f"v{i}", "str", None) for i in range(start, start + count)]
+
+
+def _factory():
+    counter = iter(range(1, 100_000))
+    return lambda namespace: f"[[{namespace}-abcd-{next(counter)}]]"
+
+
+SCOPE = {"session_id": "c1", "tenant_id": "t1"}
+
+
+@pytest.fixture
+def counted(tmp_path):
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'counted.db'}")
+    vault = SQLAlchemyVault(engine, cipher=AESGCMCipher(KEY))
+    statements: list[str] = []
+    sa.event.listen(
+        engine, "before_cursor_execute", lambda conn, cursor, sql, *_: statements.append(sql)
+    )
+    yield vault, statements
+    engine.dispose()
+
+
+def test_batch_statement_counts(counted) -> None:
+    vault, statements = counted
+    created = vault.get_or_create_tokens(**SCOPE, items=_items(100), token_factory=_factory())
+    assert len(set(created.values())) == 100
+    assert len(statements) <= 8, statements
+
+    statements.clear()
+    records = vault.resolve_tokens(**SCOPE, tokens=list(created.values()))
+    assert len(statements) == 1, statements
+    assert {r.raw_value for r in records.values()} == {f"v{i}" for i in range(100)}
+
+    statements.clear()
+    assert vault.max_sequences(**SCOPE) == {"email": 100}
+    assert len(statements) == 1
+
+
+def test_161_tokens_in_six_statements(counted) -> None:
+    vault, statements = counted
+    factory = _factory()
+    vault.get_or_create_tokens(**SCOPE, items=_items(161), token_factory=factory)
+    assert len(statements) <= 6, statements
+    statements.clear()
+    vault.get_or_create_tokens(**SCOPE, items=_items(161, start=161), token_factory=factory)
+    assert len(statements) <= 6, statements
+
+
+def test_unseeded_resume_does_not_probe_one_by_one(counted) -> None:
+    vault, statements = counted
+    first = vault.get_or_create_tokens(**SCOPE, items=_items(100), token_factory=_factory())
+    statements.clear()
+    second = vault.get_or_create_tokens(
+        **SCOPE, items=_items(2, start=100), token_factory=_factory()
+    )
+    assert not set(first.values()) & set(second.values())
+    assert len(statements) <= 7, statements
+
+
+def test_batch_and_single_agree(make_vault) -> None:
+    vault = make_vault()
+    created = vault.get_or_create_tokens(**SCOPE, items=_items(3), token_factory=_factory())
+    again = vault.get_or_create_tokens(**SCOPE, items=_items(4), token_factory=_factory())
+    assert {key: again[key] for key in created} == created
+    assert len(set(again.values())) == 4
+    single = vault.get_or_create_token(
+        **SCOPE,
+        namespace="email",
+        canonical_key="k0",
+        raw_value="v0",
+        value_type="str",
+        token_factory=lambda: pytest.fail("issued"),
+    )
+    assert single == created["email", "k0"]
+    records = vault.resolve_tokens(**SCOPE, tokens=[*again.values(), "[[email-abcd-999]]"])
+    assert set(records) == set(again.values())
+    assert vault.resolve_tokens(session_id="c2", tenant_id="t1", tokens=list(again.values())) == {}
+
+
+def test_batch_conflict_retries(make_vault, monkeypatch) -> None:
+    vault = make_vault()
+    created = vault.get_or_create_tokens(**SCOPE, items=_items(3), token_factory=_factory())
+
+    from dbcloak import vault_sql
+
+    calls = []
+    for cls in (vault_sql._SQLAlchemyTx, vault_sql._DBAPITx):
+        original = cls.select_in
+
+        def select_in(self, table, columns, where, column, values, _original=original):
+            if column == "lookup":
+                calls.append(1)
+                if len(calls) == 1:
+                    return []
+            return _original(self, table, columns, where, column, values)
+
+        monkeypatch.setattr(cls, "select_in", select_in)
+
+    again = vault.get_or_create_tokens(**SCOPE, items=_items(3), token_factory=_factory())
+    assert again == created
+    assert len(calls) == 2
+
+
+def test_threads_share_one_sqlalchemy_vault_without_a_lock(tmp_path) -> None:
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'threads.db'}")
+    vault = SQLAlchemyVault(engine, cipher=AESGCMCipher(KEY))
+    inside = threading.Barrier(2, timeout=5)
+    run = vault._run
+
+    def both_inside(operation):
+        def wrapped(tx):
+            inside.wait()  # deadlocks (and times out) if a process-wide lock serializes _run
+            return operation(tx)
+
+        return run(wrapped)
+
+    vault._run = both_inside
+    results: list[dict] = []
+    threads = [
+        threading.Thread(
+            target=lambda: results.append(vault.resolve_tokens(**SCOPE, tokens=["missing"]))
+        )
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    engine.dispose()
+    assert results == [{}, {}]
+
+
+@pytest.mark.parametrize(
+    ("dialect", "expected"),
+    [
+        ("mssql", ["NVARCHAR(255)", "payload VARCHAR(MAX)", "FLOAT(53)"]),
+        ("mysql", ["VARCHAR(255)", "payload LONGTEXT", "last_used_at DOUBLE,"]),
+        ("postgresql", ["payload TEXT", "last_used_at DOUBLE PRECISION"]),
+        ("sqlite", ["tenant TEXT", "last_used_at REAL"]),
+    ],
+)
+def test_vault_ddl_dialects(dialect, expected) -> None:
+    ddl = vault_ddl(dialect=dialect)
+    for fragment in expected:
+        assert fragment in ddl
+
+
+def test_vault_ddl_sqlite_is_executable_and_unknown_dialect_rejected() -> None:
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript(vault_ddl(dialect="sqlite"))
+    with pytest.raises(ValueError, match="dialect"):
+        vault_ddl(dialect="oracle")  # type: ignore[arg-type]
