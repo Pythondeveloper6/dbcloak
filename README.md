@@ -11,17 +11,18 @@
 
 [![CI](https://github.com/Pythondeveloper6/dbcloak/actions/workflows/ci.yml/badge.svg)](https://github.com/Pythondeveloper6/dbcloak/actions/workflows/ci.yml)
 [![Docs](https://github.com/Pythondeveloper6/dbcloak/actions/workflows/docs.yml/badge.svg)](https://pythondeveloper6.github.io/dbcloak/)
-[![PyPI](https://img.shields.io/pypi/v/dbcloak.svg)](https://pypi.org/project/dbcloak/)
-[![Downloads](https://api.pepy.tech/personalized-badge/dbcloak?period=TOTAL&units=NONE&left_text=Downloads&right_color=BLUE)](https://pepy.tech/projects/dbcloak)
+[![PyPI](https://img.shields.io/pypi/v/dbcloak?color=4f46e5&label=pypi&logo=pypi&logoColor=white)](https://pypi.org/project/dbcloak/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Zero Core Dependencies](https://img.shields.io/badge/core%20dependencies-0-brightgreen.svg)](pyproject.toml)
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/Pythondeveloper6)
 
 [**Documentation**](https://pythondeveloper6.github.io/dbcloak/) ·
 [Getting Started](https://pythondeveloper6.github.io/dbcloak/getting-started/) ·
 [SQL Guard & MCP Agents](https://pythondeveloper6.github.io/dbcloak/sql-and-agents/) ·
 [Examples](https://pythondeveloper6.github.io/dbcloak/examples/) ·
-[Threat Model](https://pythondeveloper6.github.io/dbcloak/threat-model/)
+[Threat Model](https://pythondeveloper6.github.io/dbcloak/threat-model/) ·
+[Going to Production](https://pythondeveloper6.github.io/dbcloak/production/)
 
 </div>
 
@@ -87,7 +88,7 @@ Most LLM privacy tools scan **unstructured text** with heavy NLP/NER models. Whe
 - **Cross-table referential integrity:** Shared token namespaces (`users.id` ↔ `orders.user_id`) map `42` to the exact same token across tables so joins stay intact.
 - **Safe stored chat history & RBAC unmask-on-read:** Store the LLM's reply **still tokenized** in `chat_history` (backed by an encrypted `SQLiteVault`), replay tokenized history on Turn 2, and unmask only at render time with `can_unmask=lambda ns, meta: ...`.
 - **Stream-safe & agent-safe:** One bounded linear-time parser powers `unmask()`, `unmask_stream()`, and async `aunmask_stream()` (handles tokens split across 1-char chunks). Namespace-scoped `unmask_args(args, allow=...)` blocks prompt-injected tool calls.
-- **Zero core dependencies:** Pure Python (`>=3.11`), instant install, LLM-agnostic and ORM-agnostic.
+- **Zero core dependencies:** Pure Python (`>=3.10`), instant install, LLM-agnostic and ORM-agnostic.
 
 ---
 
@@ -279,10 +280,10 @@ uv run python examples/07_v02_production_features.py
 ## Threat Model & Honest Boundaries
 
 `dbcloak` provides **pseudonymization, a fail-closed PII boundary, and auditability**. Be clear about what it does *and does not* do:
-- **Does:** Keep classified echo-only fields out of prompts, logs, and stored chat history; prevent dropped ORM fields from being read/decrypted; catch unclassified columns in CI; block cross-namespace tool-call token smuggling; emit structured `AuditEvent` records without raw PII.
-- **Does not:** Make data legally anonymous on its own (quasi-identifiers like `zip + birth_date + job_title` can still re-identify); hide a person's name if the user explicitly typed it in their prompt; detect SQL column aliasing like `SELECT ssn AS status`.
+- **Does:** Keep classified echo-only fields out of prompts, logs, and stored chat history; prevent dropped ORM fields from being read/decrypted; catch unclassified columns in CI; block SQL column aliasing/exfiltration via `policy.check_sql()`; mask known prompt values via `s.mask_text()`; block cross-namespace tool-call token smuggling; emit structured `AuditEvent` records without raw PII.
+- **Does not:** Make data legally anonymous on its own (quasi-identifiers like `zip + birth_date + job_title` can still re-identify); hide unknown/unlisted names typed by a user; detect SQL aliasing if `policy.check_sql()` is not used.
 
-See the full [Threat Model](docs/threat-model.md) and [Documentation](https://pythondeveloper6.github.io/dbcloak/).
+See the full [Threat Model](docs/threat-model.md), [Going to Production](docs/production.md), and [Documentation](https://pythondeveloper6.github.io/dbcloak/).
 
 ---
 
