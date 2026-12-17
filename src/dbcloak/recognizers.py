@@ -31,6 +31,42 @@ def _validate_namespace(namespace: str) -> None:
         raise ValueError(f"invalid namespace {namespace!r}: must match ^[a-z][a-z0-9_]{{0,31}}$")
 
 
+def _trie_regex(terms: Sequence[str], *, ignore_case: bool = False) -> str:
+    """Compile terms into a prefix-factored, longest-first regex alternation."""
+    root: dict[str, Any] = {}
+    for term in terms:
+        node = root
+        for raw_ch in term:
+            ch = raw_ch.lower() if (ignore_case and raw_ch.isascii()) else raw_ch
+            node = node.setdefault(ch, {})
+        node[""] = None
+
+    def render(node: dict[str, Any]) -> str:
+        # Collapse single-child non-terminal chains iteratively to keep regex shallow.
+        prefix: list[str] = []
+        while len(node) == 1 and "" not in node:
+            ch, nxt = next(iter(node.items()))
+            prefix.append(re.escape(ch))
+            node = nxt
+        optional = "" in node
+        children = [(k, v) for k, v in node.items() if k != ""]
+        if not children:
+            return "".join(prefix)
+        if len(children) == 1:
+            ch, nxt = children[0]
+            body = re.escape(ch) + render(nxt)
+            if optional:
+                is_single = len(body) == 1 or (body.startswith("\\") and len(body) == 2)
+                body = f"{body}?" if is_single else f"(?:{body})?"
+        else:
+            parts = [re.escape(ch) + render(nxt) for ch, nxt in children]
+            parts.sort(key=lambda p: (-len(p), p))
+            body = f"(?:{'|'.join(parts)})" + ("?" if optional else "")
+        return "".join(prefix) + body
+
+    return render(root)
+
+
 @runtime_checkable
 class Recognizer(Protocol):
     def find(self, text: str) -> list[Span]:
@@ -145,8 +181,7 @@ class KnownValuesRecognizer:
                     terms.append(term)
         pattern = None
         if terms:
-            terms.sort(key=lambda term: (-len(term), term))
-            alternation = "|".join(map(re.escape, terms))
+            alternation = _trie_regex(terms, ignore_case=bool(self._flags))
             pattern = re.compile(rf"(?<!\w)(?=({alternation})(?!\w))", self._flags)
         self._compiled = pattern, canonical
         self._loaded_at = time.monotonic()

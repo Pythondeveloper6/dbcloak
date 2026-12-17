@@ -192,3 +192,8 @@ def test_known_values_large_vocabulary() -> None:
     start = time.perf_counter()
     assert recognizer.find_canonical(text) == [(20_000, 20_011, "person", "Person 4999")]
     assert time.perf_counter() - start < 0.5
+
+
+def test_known_values_mixed_case_overlapping_prefix() -> None:
+    recognizer = known_values(["albatross", "alex", "Alex Smith"])
+    assert recognizer.find_canonical("Alex Smith") == [(0, 10, "person", "Alex Smith")]
