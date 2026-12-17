@@ -14,8 +14,9 @@ import math
 import secrets
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from datetime import timedelta
+from functools import partial
 from threading import RLock
 from typing import Any, Literal, Protocol, TypeVar
 
@@ -23,6 +24,8 @@ from dbcloak.exceptions import VaultError
 from dbcloak.types import Cipher, TokenRecord
 from dbcloak.vault import (
     _aad,
+    _Item,
+    _max_sequences,
     _new_token,
     _PlaintextCipher,
     _table_names,
@@ -35,6 +38,7 @@ __all__ = ["DBAPIVault", "SQLAlchemyVault"]
 
 _T = TypeVar("_T")
 _MAX_CONFLICT_ATTEMPTS = 10
+_IN_CHUNK = 500  # stays under SQL Server's 2100 and older SQLite's 999 bound parameters
 _AAD_VERSION = "1:"
 
 
@@ -53,7 +57,26 @@ class _Tx(Protocol):
         order_by: str | None = None,
     ) -> list[Sequence[Any]]: ...
 
+    def select_in(
+        self,
+        table: str,
+        columns: Sequence[str],
+        where: Mapping[str, Any],
+        column: str,
+        values: Sequence[Any],
+    ) -> list[Sequence[Any]]:
+        """``select`` with an extra ``column IN (values)``, one statement per ``_IN_CHUNK``."""
+        ...
+
     def insert(self, table: str, values: Mapping[str, Any]) -> None: ...
+
+    def insert_many(self, table: str, rows: Sequence[Mapping[str, Any]]) -> None: ...
+
+    def touch(self, now: float, where: Mapping[str, Any]) -> None: ...
+
+    def purge(self, cutoff: float, use_last_used: bool) -> int:
+        """Delete sessions older than ``cutoff`` and their tokens; return the session count."""
+        ...
 
     def set_nonce(self, nonce: str, where: Mapping[str, Any]) -> int:
         """Set the nonce only where it is still NULL; return the number of rows changed."""
@@ -88,11 +111,32 @@ class _SQLVault:
                 f"{type(self).__name__} needs a cipher; pass allow_plaintext=True to store raw "
                 "values unencrypted (local development only)"
             )
-        self._lock = RLock()
+        self._lock: AbstractContextManager[Any] = RLock()
         self._cipher: Cipher = cipher if cipher is not None else _PlaintextCipher()
+        # None until the sessions table has been seen; 0.2 tables have no last_used_at column.
+        self._last_used: bool | None = None
 
     def _transaction(self) -> AbstractContextManager[_Tx]:
         raise NotImplementedError
+
+    def _probe(self, column: str) -> bool:
+        """Whether ``SELECT column FROM sessions`` runs, in a transaction of its own."""
+        try:
+            with self._transaction() as tx:
+                tx.select("sessions", (column,), {"tenant": ""})
+        except (VaultError, _Conflict):
+            return False
+        return True
+
+    def _has_last_used(self) -> bool:
+        if self._last_used is None:
+            with self._lock:
+                if self._probe("last_used_at"):
+                    self._last_used = True
+                elif self._probe("created_at"):
+                    self._last_used = False
+                # Neither: no table (or no database) yet. Ask again next time.
+        return bool(self._last_used)
 
     def _run(self, operation: Callable[[_Tx], _T]) -> _T:
         with self._lock:
@@ -111,8 +155,10 @@ class _SQLVault:
         except Exception as exc:
             raise VaultError("vault record failed decryption or authentication") from exc
 
-    def _session_row(self, tx: _Tx, tenant: str, session: str) -> tuple[str | None, bytes]:
-        """Return (nonce, plaintext lookup key), creating the session row if needed."""
+    def _session_row(
+        self, tx: _Tx, tenant: str, session: str, last_used: bool
+    ) -> tuple[str | None, bytes, bool]:
+        """Return (nonce, plaintext lookup key, created), creating the session row if needed."""
         scope = _scope(tenant, session)
         aad = _record_aad(scope["tenant"], scope["session"], "lookup_key")
         rows = tx.select("sessions", ("nonce", "lookup_key"), scope)
@@ -120,25 +166,28 @@ class _SQLVault:
             nonce, stored = rows[0]
             if not stored.startswith(_AAD_VERSION):
                 aad = _aad(tenant, session, "lookup_key")
-            return nonce, self._decrypt(stored, aad)
+            return nonce, self._decrypt(stored, aad), False
         key = secrets.token_bytes(32)
+        now = time.time()
         tx.insert(
             "sessions",
             {
                 **scope,
                 "lookup_key": _seal(self._cipher, key, aad),
-                "created_at": time.time(),
+                "created_at": now,
+                **({"last_used_at": now} if last_used else {}),
             },
         )
-        return None, key
+        return None, key, True
 
     def get_or_create_nonce(
         self, *, session_id: str, tenant_id: str | None, nonce_factory: Callable[[], str]
     ) -> str:
         tenant = json.dumps(tenant_id)
+        last_used = self._has_last_used()
 
         def operation(tx: _Tx) -> str:
-            nonce, _ = self._session_row(tx, tenant, session_id)
+            nonce, _, _ = self._session_row(tx, tenant, session_id, last_used)
             if nonce is None:
                 nonce = nonce_factory()
                 if tx.set_nonce(nonce, _scope(tenant, session_id)) != 1:
@@ -159,50 +208,119 @@ class _SQLVault:
         token_factory: Callable[[], str],
         metadata: Mapping[str, Any] | None = None,
     ) -> str:
+        item = (namespace, canonical_key, raw_value, value_type, metadata)
+        return self.get_or_create_tokens(
+            session_id=session_id,
+            tenant_id=tenant_id,
+            items=[item],
+            token_factory=lambda _: token_factory(),
+        )[namespace, canonical_key]
+
+    def get_or_create_tokens(
+        self,
+        *,
+        session_id: str,
+        tenant_id: str | None,
+        items: Sequence[_Item],
+        token_factory: Callable[[str], str],
+    ) -> dict[tuple[str, str], str]:
+        """Return ``{(namespace, canonical_key): token}``, creating missing tokens in one batch.
+
+        ``token_factory`` is called with the namespace of each token to issue.
+        """
+        if not items:
+            return {}
         tenant = json.dumps(tenant_id)
         scope = _scope(tenant, session_id)
-        encoded_type, encoded = encode_value(raw_value)
-        payload = json.dumps(
-            {
-                "namespace": namespace,
-                "value_type": value_type,
-                "codec": encoded_type,
-                "value": encoded,
-                "metadata": dict(metadata or {}),
-            },
-            ensure_ascii=False,
-        ).encode()
-
-        def operation(tx: _Tx) -> str:
-            _, key = self._session_row(tx, tenant, session_id)
-            lookup = hmac.digest(key, _aad(namespace, canonical_key), "sha256").hex()
-            rows = tx.select("tokens", ("token",), {**scope, "lookup": lookup})
-            if rows:
-                return str(rows[0][0])
-
-            def taken(candidate: str) -> bool:
-                where = {**scope, "token_hash": _digest(candidate)}
-                return bool(tx.select("tokens", ("token_hash",), where))
-
-            token = _new_token(token_factory, taken)
-            tx.insert(
-                "tokens",
-                {
-                    **scope,
-                    "lookup": lookup,
-                    "token_hash": _digest(token),
-                    "token": token,
-                    "payload": _seal(
-                        self._cipher,
-                        payload,
-                        _record_aad(scope["tenant"], scope["session"], "payload", token),
-                    ),
-                    "created_at": time.time(),
-                },
+        payloads: dict[tuple[str, str], bytes] = {}
+        for namespace, canonical_key, raw_value, value_type, metadata in items:
+            encoded_type, encoded = encode_value(raw_value)
+            payloads.setdefault(
+                (namespace, canonical_key),
+                json.dumps(
+                    {
+                        "namespace": namespace,
+                        "value_type": value_type,
+                        "codec": encoded_type,
+                        "value": encoded,
+                        "metadata": dict(metadata or {}),
+                    },
+                    ensure_ascii=False,
+                ).encode(),
             )
-            return token
+        last_used = self._has_last_used()
+
+        def operation(tx: _Tx) -> dict[tuple[str, str], str]:
+            if last_used:
+                # First statement on purpose: it locks an existing session row against purge
+                # and other writers before anything is read.
+                tx.touch(time.time(), scope)
+            _, key, created = self._session_row(tx, tenant, session_id, last_used)
+            lookups = {hmac.digest(key, _aad(*item), "sha256").hex(): item for item in payloads}
+            found: dict[tuple[str, str], str] = {}
+            if not created:
+                rows = tx.select_in("tokens", ("lookup", "token"), scope, "lookup", list(lookups))
+                found = {lookups[lookup]: str(token) for lookup, token in rows}
+            missing = {lookup: item for lookup, item in lookups.items() if item not in found}
+            if not missing:
+                return found
+            tokens = self._issue(
+                tx, scope, [item[0] for item in missing.values()], token_factory, check=not created
+            )
+            now = time.time()
+            tx.insert_many(
+                "tokens",
+                [
+                    {
+                        **scope,
+                        "lookup": lookup,
+                        "token_hash": _digest(token),
+                        "token": token,
+                        "payload": _seal(
+                            self._cipher,
+                            payloads[item],
+                            _record_aad(scope["tenant"], scope["session"], "payload", token),
+                        ),
+                        "created_at": now,
+                    }
+                    for (lookup, item), token in zip(missing.items(), tokens, strict=True)
+                ],
+            )
+            return {**found, **dict(zip(missing.values(), tokens, strict=True))}
 
         return self._run(operation)
+
+    @staticmethod
+    def _issue(
+        tx: _Tx,
+        scope: Mapping[str, str],
+        namespaces: Sequence[str],
+        token_factory: Callable[[str], str],
+        check: bool,
+    ) -> list[str]:
+        """One unused token per namespace, in at most two statements however many are taken."""
+        used: set[str] = set()
+        tokens: list[str] = []
+        for namespace in namespaces:
+            token = _new_token(partial(token_factory, namespace), used.__contains__)
+            used.add(token)
+            tokens.append(token)
+        if not check:
+            return tokens
+        hashes = [_digest(token) for token in tokens]
+        taken = {
+            row[0] for row in tx.select_in("tokens", ("token_hash",), scope, "token_hash", hashes)
+        }
+        if taken:
+            taken = {row[0] for row in tx.select("tokens", ("token_hash",), scope)}
+            for i, namespace in enumerate(namespaces):
+                if hashes[i] in taken:
+                    tokens[i] = _new_token(
+                        partial(token_factory, namespace),
+                        lambda t: t in used or _digest(t) in taken,
+                    )
+                    used.add(tokens[i])
+        return tokens
 
     def _record(self, tenant: str, session: str, token: str, stored: str) -> TokenRecord:
         aad = (
@@ -231,6 +349,34 @@ class _SQLVault:
 
         return self._run(operation)
 
+    def resolve_tokens(
+        self, *, session_id: str, tenant_id: str | None, tokens: Sequence[str]
+    ) -> dict[str, TokenRecord]:
+        """Records for the ``tokens`` that exist in this session, keyed by token."""
+        if not tokens:
+            return {}
+        tenant = json.dumps(tenant_id)
+        scope = _scope(tenant, session_id)
+        by_hash = {_digest(token): token for token in tokens}
+
+        def operation(tx: _Tx) -> dict[str, TokenRecord]:
+            rows = tx.select_in(
+                "tokens", ("token_hash", "payload"), scope, "token_hash", list(by_hash)
+            )
+            return {
+                by_hash[token_hash]: self._record(tenant, session_id, by_hash[token_hash], stored)
+                for token_hash, stored in rows
+            }
+
+        return self._run(operation)
+
+    def max_sequences(self, *, session_id: str, tenant_id: str | None) -> dict[str, int]:
+        """Highest issued sequence number per namespace, in one query."""
+        scope = _scope(json.dumps(tenant_id), session_id)
+        return self._run(
+            lambda tx: _max_sequences(str(row[0]) for row in tx.select("tokens", ("token",), scope))
+        )
+
     def list_records(self, *, session_id: str, tenant_id: str | None) -> list[TokenRecord]:
         tenant = json.dumps(tenant_id)
         where = _scope(tenant, session_id)
@@ -250,54 +396,72 @@ class _SQLVault:
 
         self._run(operation)
 
-    def purge(self, *, older_than: timedelta | float) -> int:
-        """Delete expired sessions and their tokens, returning the deleted session count."""
+    def purge(
+        self,
+        *,
+        older_than: timedelta | float,
+        by: Literal["last_used_at", "created_at"] = "last_used_at",
+    ) -> int:
+        """Delete expired sessions and their tokens, returning the deleted session count.
+
+        ``by="last_used_at"`` measures from the last token write (reads do not count) and falls
+        back to ``created_at`` for rows, or whole tables, that have no ``last_used_at``.
+        """
         seconds = older_than.total_seconds() if isinstance(older_than, timedelta) else older_than
         if not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
             raise ValueError("older_than must be a finite, nonnegative duration")
+        if by not in ("last_used_at", "created_at"):
+            raise ValueError("by must be 'last_used_at' or 'created_at'")
         cutoff = time.time() - seconds
+        use_last_used = by == "last_used_at" and self._has_last_used()
+        return self._run(lambda tx: tx.purge(cutoff, use_last_used))
 
-        def operation(tx: _Tx) -> int:
-            count = 0
-            for tenant, session, created_at in tx.select(
-                "sessions", ("tenant", "session", "created_at"), {}
-            ):
-                if created_at < cutoff:
-                    scope = {"tenant": tenant, "session": session}
-                    tx.delete("tokens", scope)
-                    tx.delete("sessions", scope)
-                    count += 1
-            return count
-
-        return self._run(operation)
-
-    def rewrap(self, new_cipher: Cipher) -> int:
+    def rewrap(self, new_cipher: Cipher, *, batch_size: int = 500) -> int:
         """Rotate ciphertexts and return the number of sessions and tokens re-encrypted.
 
-        Pause other vault instances during rotation and reopen them with the new cipher.
+        Runs in one transaction, reading and re-encrypting ``batch_size`` ciphertexts at a time.
+        Pause other users of the vault during rotation and reopen them with the new cipher.
         Legacy records require original IDs to reconstruct their associated data and cause
         rotation to fail atomically.
         """
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+            raise ValueError("batch_size must be a positive integer")
 
         def operation(tx: _Tx) -> int:
             count = 0
-            for table, column, extra_keys in (
-                ("sessions", "lookup_key", ()),
-                ("tokens", "payload", ("lookup", "token")),
+            for table, column, key_columns, extra in (
+                ("sessions", "lookup_key", ("tenant", "session"), ()),
+                ("tokens", "payload", ("tenant", "session", "lookup"), ("token",)),
             ):
-                for tenant, session, stored, *extra in tx.select(
-                    table, ("tenant", "session", column, *extra_keys), {}
-                ):
-                    if not stored.startswith(_AAD_VERSION):
-                        raise VaultError("cannot rewrap legacy vault records without original IDs")
-                    scope = {"tenant": tenant, "session": session}
-                    if extra:
-                        scope["lookup"] = extra[0]
-                    aad = _record_aad(tenant, session, column, extra[1] if extra else "")
-                    tx.update(
-                        table, column, _seal(new_cipher, self._decrypt(stored, aad), aad), scope
+                # shortcut: primary keys are read up front because LIMIT is not portable across
+                # DB-API drivers; switch to keyset pagination if the keys alone outgrow memory.
+                keys = [tuple(row) for row in tx.select(table, key_columns, {})]
+                for start in range(0, len(keys), batch_size):
+                    batch = set(keys[start : start + batch_size])
+                    rows = tx.select_in(
+                        table,
+                        (*key_columns, column, *extra),
+                        {},
+                        key_columns[-1],
+                        list({key[-1] for key in batch}),
                     )
-                    count += 1
+                    for row in rows:
+                        key = tuple(row[: len(key_columns)])
+                        if key not in batch:
+                            continue
+                        stored = row[len(key_columns)]
+                        if not stored.startswith(_AAD_VERSION):
+                            raise VaultError(
+                                "cannot rewrap legacy vault records without original IDs"
+                            )
+                        aad = _record_aad(key[0], key[1], column, row[-1] if extra else "")
+                        tx.update(
+                            table,
+                            column,
+                            _seal(new_cipher, self._decrypt(stored, aad), aad),
+                            dict(zip(key_columns, key, strict=True)),
+                        )
+                        count += 1
             return count
 
         with self._lock:
@@ -328,8 +492,42 @@ class _SQLAlchemyTx:
             query = query.order_by(t.c[order_by])
         return [tuple(row) for row in self._conn.execute(query)]
 
+    def select_in(
+        self,
+        table: str,
+        columns: Sequence[str],
+        where: Mapping[str, Any],
+        column: str,
+        values: Sequence[Any],
+    ) -> list[Sequence[Any]]:
+        t = self._tables[table]
+        query = self._sa.select(*(t.c[c] for c in columns)).where(*self._where(t, where))
+        rows: list[Sequence[Any]] = []
+        for start in range(0, len(values), _IN_CHUNK):
+            chunk = values[start : start + _IN_CHUNK]
+            result = self._conn.execute(query.where(t.c[column].in_(chunk)))
+            rows += (tuple(row) for row in result)
+        return rows
+
     def insert(self, table: str, values: Mapping[str, Any]) -> None:
         self._conn.execute(self._tables[table].insert().values(**values))
+
+    def insert_many(self, table: str, rows: Sequence[Mapping[str, Any]]) -> None:
+        self._conn.execute(self._tables[table].insert(), list(rows))
+
+    def touch(self, now: float, where: Mapping[str, Any]) -> None:
+        t = self._tables["sessions"]
+        self._conn.execute(t.update().where(*self._where(t, where)).values(last_used_at=now))
+
+    def purge(self, cutoff: float, use_last_used: bool) -> int:
+        s, t = self._tables["sessions"], self._tables["tokens"]
+        age = self._sa.func.coalesce(s.c.last_used_at, s.c.created_at)
+        expired = (age if use_last_used else s.c.created_at) < cutoff
+        owned = self._sa.exists().where(
+            s.c.tenant == t.c.tenant, s.c.session == t.c.session, expired
+        )
+        self._conn.execute(t.delete().where(owned))
+        return int(self._conn.execute(s.delete().where(expired)).rowcount)
 
     def set_nonce(self, nonce: str, where: Mapping[str, Any]) -> int:
         t = self._tables["sessions"]
@@ -348,8 +546,9 @@ class _SQLAlchemyTx:
 class SQLAlchemyVault(_SQLVault):
     """Durable vault on a SQLAlchemy ``Engine`` (install ``dbcloak[sqlalchemy]``).
 
-    Every operation runs in its own transaction from ``engine.begin()``. The engine stays owned
-    by the caller.
+    Every operation runs in its own transaction from ``engine.begin()``, so threads are limited
+    only by the engine's pool (a ``StaticPool`` shares one connection and is serialized). The
+    engine stays owned by the caller.
     """
 
     def __init__(
@@ -371,6 +570,8 @@ class SQLAlchemyVault(_SQLVault):
             ) from exc
         super().__init__(cipher, allow_plaintext)
         _table_names(table_prefix, schema)
+        if not isinstance(getattr(engine, "pool", None), sa.pool.StaticPool):
+            self._lock = nullcontext()
         self._sa: Any = sa
         self._engine = engine
         metadata = sa.MetaData(schema=schema)
@@ -384,6 +585,9 @@ class SQLAlchemyVault(_SQLVault):
         def created_at() -> Any:
             return sa.Column("created_at", sa.Double(), nullable=False)
 
+        def last_used_at() -> Any:
+            return sa.Column("last_used_at", sa.Double(), nullable=True)
+
         self._tables = {
             "sessions": sa.Table(
                 f"{table_prefix}sessions",
@@ -393,6 +597,7 @@ class SQLAlchemyVault(_SQLVault):
                 sa.Column("nonce", sa.String(255)),
                 text("lookup_key"),
                 created_at(),
+                last_used_at(),
             ),
             "tokens": sa.Table(
                 f"{table_prefix}tokens",
@@ -414,6 +619,7 @@ class SQLAlchemyVault(_SQLVault):
                 raise VaultError(f"cannot create vault tables ({type(exc).__name__})") from getattr(
                     exc, "orig", None
                 )
+            self._has_last_used()
 
     @contextmanager
     def _transaction(self) -> Iterator[_Tx]:
@@ -441,14 +647,18 @@ class _DBAPITx:
     def __init__(self, cursor: Any, tables: Mapping[str, str], paramstyle: str) -> None:
         self._cursor, self._tables, self._paramstyle = cursor, tables, paramstyle
 
-    def _execute(self, sql: str, params: Sequence[Any]) -> None:
+    def _sql(self, sql: str, count: int) -> str:
         # Only validated table names and literal column names are interpolated; values are bound.
         placeholder = _PLACEHOLDERS[self._paramstyle]
-        sql = sql.format(*(placeholder(i) for i in range(len(params))))
+        return sql.format(*(placeholder(i) for i in range(count)))
+
+    def _params(self, params: Sequence[Any]) -> Any:
         if self._paramstyle == "pyformat":
-            self._cursor.execute(sql, {f"p{i}": value for i, value in enumerate(params)})
-        else:
-            self._cursor.execute(sql, tuple(params))
+            return {f"p{i}": value for i, value in enumerate(params)}
+        return tuple(params)
+
+    def _execute(self, sql: str, params: Sequence[Any]) -> None:
+        self._cursor.execute(self._sql(sql, len(params)), self._params(params))
 
     @staticmethod
     def _where(where: Mapping[str, Any]) -> str:
@@ -469,10 +679,59 @@ class _DBAPITx:
         self._execute(sql, list(where.values()))
         return list(self._cursor.fetchall())
 
+    def select_in(
+        self,
+        table: str,
+        columns: Sequence[str],
+        where: Mapping[str, Any],
+        column: str,
+        values: Sequence[Any],
+    ) -> list[Sequence[Any]]:
+        rows: list[Sequence[Any]] = []
+        for start in range(0, len(values), _IN_CHUNK):
+            chunk = values[start : start + _IN_CHUNK]
+            conditions = [self._where(where)] if where else []
+            conditions.append(f"{column} IN ({', '.join('{}' for _ in chunk)})")
+            sql = (
+                f"SELECT {', '.join(columns)} FROM {self._tables[table]}"
+                f" WHERE {' AND '.join(conditions)}"
+            )
+            self._execute(sql, [*where.values(), *chunk])
+            rows += self._cursor.fetchall()
+        return rows
+
+    def _insert_sql(self, table: str, columns: Sequence[str]) -> str:
+        marks = ", ".join("{}" for _ in columns)
+        sql = f"INSERT INTO {self._tables[table]} ({', '.join(columns)}) VALUES ({marks})"
+        return self._sql(sql, len(columns))
+
     def insert(self, table: str, values: Mapping[str, Any]) -> None:
-        marks = ", ".join("{}" for _ in values)
-        sql = f"INSERT INTO {self._tables[table]} ({', '.join(values)}) VALUES ({marks})"
-        self._execute(sql, list(values.values()))
+        self._cursor.execute(
+            self._insert_sql(table, list(values)), self._params(list(values.values()))
+        )
+
+    def insert_many(self, table: str, rows: Sequence[Mapping[str, Any]]) -> None:
+        self._cursor.executemany(
+            self._insert_sql(table, list(rows[0])),
+            [self._params(list(row.values())) for row in rows],
+        )
+
+    def touch(self, now: float, where: Mapping[str, Any]) -> None:
+        sql = (
+            f"UPDATE {self._tables['sessions']} SET last_used_at = {{}} WHERE {self._where(where)}"
+        )
+        self._execute(sql, [now, *where.values()])
+
+    def purge(self, cutoff: float, use_last_used: bool) -> int:
+        s, t = self._tables["sessions"], self._tables["tokens"]
+        age = f"COALESCE({s}.last_used_at, {s}.created_at)" if use_last_used else f"{s}.created_at"
+        self._execute(
+            f"DELETE FROM {t} WHERE EXISTS (SELECT 1 FROM {s} WHERE {s}.tenant = {t}.tenant"
+            f" AND {s}.session = {t}.session AND {age} < {{}})",
+            [cutoff],
+        )
+        self._execute(f"DELETE FROM {s} WHERE {age} < {{}}", [cutoff])
+        return max(int(self._cursor.rowcount), 0)
 
     def set_nonce(self, nonce: str, where: Mapping[str, Any]) -> int:
         sql = (
@@ -520,6 +779,7 @@ class DBAPIVault(_SQLVault):
             statements = vault_ddl(table_prefix=table_prefix, schema=schema).split(";")
             for table, statement in zip((sessions, tokens), statements, strict=False):
                 self._create_if_missing(table, statement)
+            self._has_last_used()
 
     def _create_if_missing(self, table: str, statement: str) -> None:
         # Probe instead of IF NOT EXISTS, which is not ANSI (and missing on SQL Server).

@@ -82,3 +82,4 @@ nav:
   - Masked History & Vaults: vaults.md
   - Examples: examples.md
   - Threat Model: threat-model.md
+  - Going to Production: production.md

@@ -101,21 +101,25 @@ def validate_database(
     reader: MetadataReader | None = None,
     encrypted_columns: Mapping[SourceKey, Iterable[str]] | None = None,
     allow_encrypted_keep: Mapping[SourceKey, Iterable[str]] | None = None,
+    column_map: Mapping[SourceKey, Mapping[str, str]] | None = None,
 ) -> None:
     """Fail if database columns are unclassified or encrypted columns are sent in clear.
 
     ``tables`` maps each policy source to ``"table"`` or ``"schema.table"``. The
-    ``encrypted_columns`` and ``allow_encrypted_keep`` mappings use the same source keys.
+    ``encrypted_columns``, ``allow_encrypted_keep``, and ``column_map`` use the same source keys.
+    ``column_map`` maps reshaped result keys to bare or qualified database column names.
     """
     from dbcloak.policy import source_name
 
     encrypted_columns = encrypted_columns or {}
     allow_encrypted_keep = allow_encrypted_keep or {}
+    column_map = column_map or {}
     problems = [
         f"{option} references source {source_name(source)!r}, which is not in tables"
         for option, mapping in (
             ("encrypted_columns", encrypted_columns),
             ("allow_encrypted_keep", allow_encrypted_keep),
+            ("column_map", column_map),
         )
         for source in mapping
         if source not in tables
@@ -135,14 +139,37 @@ def validate_database(
             for folded, name in declared.items()
             if folded not in present
         )
+        aliases = column_map.get(source, {})
+        names = {col.name for col in columns}
+        result_keys: dict[str, list[str]] = {}
+        for key, target in aliases.items():
+            qualifier, _, column = target.rpartition(".")
+            if target in names:
+                column = target
+                qualifier = ""
+            if column not in names or (
+                qualifier and qualifier not in (qualified, qualified.rsplit(".", 1)[-1])
+            ):
+                problems.append(f"column_map references unknown column {target!r} for {qualified}")
+            elif key not in rules:
+                problems.append(f"column_map references {key!r}, which has no policy rule")
+            else:
+                result_keys.setdefault(column, []).append(key)
         for col in columns:
-            if col.name not in rules:
+            keys = result_keys.get(col.name, [])
+            if col.name in rules and col.name not in aliases:
+                keys = [*keys, col.name]
+            if not keys:
                 if policy.unmapped == "error":
                     problems.append(f"{qualified}.{col.name} has no policy rule")
                 continue
             folded = col.name.casefold()
             encrypted = col.encrypted or folded in declared
-            if encrypted and folded not in allowed and _sends_in_clear(rules[col.name]):
+            if (
+                encrypted
+                and folded not in allowed
+                and any(_sends_in_clear(rules[key]) for key in keys)
+            ):
                 problems.append(
                     f"{qualified}.{col.name} is an encrypted column but its rule sends it in "
                     "clear; add it to allow_encrypted_keep if intended"

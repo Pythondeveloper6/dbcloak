@@ -137,3 +137,50 @@ def test_concurrent_creators_converge(client, cipher, vault):
 
     assert first == second
     assert [record.token for record in vault.list_records(**SCOPE)] == [first]
+
+
+def _items(count):
+    return [("email", f"k{i}", f"v{i}", "str", None) for i in range(count)]
+
+
+def _factory(start=1):
+    counter = iter(range(start, 10_000))
+    return lambda namespace: f"[[{namespace}-abcd-{next(counter)}]]"
+
+
+def test_batch_round_trip_in_few_round_trips(client, vault, monkeypatch):
+    calls = []
+    pipeline_cls = type(client.pipeline())
+    original = pipeline_cls.immediate_execute_command
+
+    def counted(self, *args, **kwargs):
+        calls.append(args[0])
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline_cls, "immediate_execute_command", counted)
+    created = vault.get_or_create_tokens(**SCOPE, items=_items(100), token_factory=_factory())
+    assert len(set(created.values())) == 100
+    # WATCH, HGET lookup key, HMGET lookups, HMGET clash check; writes go in one MULTI/EXEC.
+    assert len(calls) <= 5
+    again = vault.get_or_create_tokens(
+        **SCOPE, items=_items(100), token_factory=lambda _: pytest.fail("issued")
+    )
+    assert again == created
+    records = vault.resolve_tokens(**SCOPE, tokens=[*created.values(), "[[email-abcd-999]]"])
+    assert {t: r.raw_value for t, r in records.items()} == {
+        created["email", f"k{i}"]: f"v{i}" for i in range(100)
+    }
+    assert vault.max_sequences(**SCOPE) == {"email": 100}
+
+
+def test_batch_skips_taken_tokens(vault):
+    vault.get_or_create_tokens(**SCOPE, items=_items(3), token_factory=_factory())
+    grown = vault.get_or_create_tokens(**SCOPE, items=_items(6), token_factory=_factory())
+    assert len(set(grown.values())) == 6
+    assert len(vault.list_records(**SCOPE)) == 6
+
+
+def test_empty_batches(vault):
+    assert vault.get_or_create_tokens(**SCOPE, items=[], token_factory=_factory()) == {}
+    assert vault.resolve_tokens(**SCOPE, tokens=[]) == {}
+    assert vault.max_sequences(**SCOPE) == {}

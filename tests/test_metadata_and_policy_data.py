@@ -35,6 +35,22 @@ def test_validate_database_passes(engine: Any) -> None:
     _policy().validate_database(engine, {"members": "main.members"})
 
 
+@pytest.mark.parametrize("column", ["email", "members.email", "main.members.email"])
+def test_validate_database_column_map(engine: Any, column: str) -> None:
+    policy = Policy(
+        {"result": {"id": t.keep(), "contact_email": t.token("email"), "secret": t.drop()}}
+    )
+    tables = {"result": "main.members"}
+    with pytest.raises(SchemaDriftError, match="email has no policy rule"):
+        policy.validate_database(engine, tables)
+    column_map = {"result": {"contact_email": column}}
+    policy.validate_database(engine, tables, column_map=column_map)
+    with pytest.raises(SchemaDriftError, match="email is an encrypted column"):
+        policy.override({"result": {"contact_email": t.keep()}}).validate_database(
+            engine, tables, column_map=column_map, encrypted_columns={"result": ["email"]}
+        )
+
+
 def test_extra_database_column(engine: Any) -> None:
     with engine.begin() as conn:
         conn.execute(sa.text("ALTER TABLE members ADD COLUMN nickname TEXT"))
@@ -219,10 +235,42 @@ def test_invalid_documents() -> None:
             Policy.from_json(text)
 
 
-def test_recognizers_are_not_serializable() -> None:
-    policy = Policy({"s": {"f": t.scrub_text(recognizers=[t.known_values(["Alice"])])}})
-    with pytest.raises(PolicyError, match="recognizers"):
-        policy.to_dict()
+def test_policy_recognizer_round_trip() -> None:
+    names = t.known_values(["Alice"], name="contacts")
+    codes = t.RegexRecognizer({"code": r"ABC[0-9]+"}, name="codes")
+    policy = Policy(
+        {"s": {"data": {"f": t.scrub_text(recognizers=[names, t.locale_pack("uk"), codes])}}}
+    )
+    data = policy.to_dict()
+    assert data["sources"]["s"]["data"]["fields"]["f"]["recognizers"] == [
+        {"kind": "known_values", "namespace": "person", "name": "contacts"},
+        {"kind": "locale", "locale": "uk"},
+        {"kind": "regex", "namespaces": ["code"], "name": "codes"},
+    ]
+    assert json.loads(policy.to_json()) == data
+    assert "KnownValuesRecognizer" in policy.report()
+    with pytest.raises(PolicyError, match=r"from_dict.*recognizers=.*contacts"):
+        Policy.from_dict(data)
+    with pytest.raises(PolicyError, match=r"from_dict.*recognizers=.*codes"):
+        Policy.from_dict(data, recognizers={"contacts": names})
+    restored = Policy.from_dict(data, recognizers={"contacts": names, "codes": codes})
+    assert restored.to_dict() == data
+    assert restored.fingerprint() == policy.fingerprint()
+    restored_rule = restored.rules_for("s")["data"]["f"]
+    assert restored_rule.recognizers[0] is names
+    assert restored_rule.recognizers[1].find("SW1A 1AA") == [(0, 8, "postcode")]
+    assert restored_rule.recognizers[2] is codes
+
+
+def test_policy_custom_recognizer_description() -> None:
+    class Custom:
+        def find(self, text: str) -> list[tuple[int, int, str]]:
+            return []
+
+    policy = Policy({"s": {"f": t.scrub_text(recognizers=[Custom()])}})
+    assert policy.to_dict()["sources"]["s"]["f"]["recognizers"] == [
+        {"kind": "custom", "type": Custom.__qualname__},
+    ]
 
 
 def test_report() -> None:

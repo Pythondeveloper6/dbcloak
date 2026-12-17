@@ -88,7 +88,14 @@ def test_find_tokens(session):
 
 
 @pytest.mark.parametrize(
-    "near", ["[[ email-abcd-1 ]]", "[[email-abcd-1 ]]", "[[\temail-abcd-1]]", "[[email-abcd-1]"]
+    "near",
+    [
+        "[[ email-abcd-1 ]]",
+        "[[email-abcd-1 ]]",
+        "[[\temail-abcd-1]]",
+        "[[email-abcd-1]",
+        "[email-abcd-1]]",
+    ],
 )
 def test_repair_near_miss(session, events, near):
     assert session.unmask(f"to {near}.") == f"to {near}."
@@ -98,7 +105,7 @@ def test_repair_near_miss(session, events, near):
 
 
 @pytest.mark.parametrize(
-    "near", ["[[ email-zzzz-9 ]]", "[[email-zzzz-9]", "[[ email-abcd-1 ]", "[email-abcd-1]]"]
+    "near", ["[[ email-zzzz-9 ]]", "[[email-zzzz-9]", "[[ email-abcd-1 ]", "[email-zzzz-9]"]
 )
 def test_repair_leaves_unknown_and_other_shapes(session, events, near):
     assert session.unmask(near, repair_near_miss=True) == near

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import re
+import time
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import lru_cache
+from itertools import chain
 from threading import Lock
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 __all__ = [
     "KnownValuesRecognizer",
@@ -20,6 +22,8 @@ __all__ = [
 
 Span = tuple[int, int, str]
 _NAMESPACE = re.compile(r"[a-z][a-z0-9_]{0,31}")
+# Equivalences used by IGNORECASE that need a single-character canonical key.
+_REGEX_CASE_EQUIVALENTS = str.maketrans("İıΐΰﬅ", "iiΐΰﬆ")
 
 
 def _validate_namespace(namespace: str) -> None:
@@ -56,14 +60,29 @@ class RegexRecognizer:
     """Find matches from named regular expressions."""
 
     def __init__(
-        self, patterns: Mapping[str, str | re.Pattern[str]], *, namespace_prefix: str = ""
+        self,
+        patterns: Mapping[str, str | re.Pattern[str]],
+        *,
+        namespace_prefix: str = "",
+        name: str | None = None,
     ) -> None:
+        self._name = name
+        self._locale: str | None = None
         self._patterns: list[tuple[str, re.Pattern[str]]] = []
         for name, pattern in patterns.items():
             _validate_namespace(name)
             namespace = f"{namespace_prefix}_{name}" if namespace_prefix else name
             _validate_namespace(namespace)
             self._patterns.append((namespace, re.compile(pattern)))
+
+    def describe(self) -> dict[str, Any]:
+        if self._locale is not None:
+            return {"kind": "locale", "locale": self._locale}
+        return {
+            "kind": "regex",
+            "namespaces": [namespace for namespace, _ in self._patterns],
+            "name": self._name,
+        }
 
     def find(self, text: str) -> list[Span]:
         return merge_spans(
@@ -85,36 +104,76 @@ class KnownValuesRecognizer:
         namespace: str = "person",
         min_length: int = 3,
         case_sensitive: bool = False,
+        aliases: Mapping[str, str] | None = None,
+        ttl: float | None = None,
+        name: str | None = None,
     ) -> None:
         _validate_namespace(namespace)
         self._namespace = namespace
         self._min_length = min_length
         self._flags = 0 if case_sensitive else re.IGNORECASE
+        self._name = name
+        self._aliases = dict(aliases or {})
+        self._ttl = ttl
         self._loader = values if callable(values) else None
+        self._values = () if callable(values) else tuple(values)
         self._lock = Lock()
-        self._patterns = None if callable(values) else self._compile(values)
+        self._compiled: tuple[re.Pattern[str] | None, dict[str, str]] | None = None
+        self._loaded_at = 0.0
 
-    def _compile(self, values: Iterable[str]) -> tuple[re.Pattern[str], ...]:
-        return tuple(
-            re.compile(rf"(?<!\w){re.escape(value)}(?!\w)", self._flags)
-            for value in set(values)
-            if value and len(value) >= self._min_length
+    def describe(self) -> dict[str, Any]:
+        return {"kind": "known_values", "namespace": self._namespace, "name": self._name}
+
+    def _key(self, text: str) -> str:
+        if not self._flags or text.isascii():
+            return text.lower() if self._flags else text
+        return "".join(
+            folded if len(folded) == 1 else char.lower()
+            for char in text.translate(_REGEX_CASE_EQUIVALENTS)
+            for folded in (char.casefold(),)
         )
+
+    def _refresh(self) -> None:
+        values = self._loader() if self._loader is not None else self._values
+        canonical: dict[str, str] = {}
+        terms: list[str] = []
+        for term, value in chain(self._aliases.items(), ((value, value) for value in values)):
+            if term and (len(term) >= self._min_length or term in self._aliases):
+                key = self._key(term)
+                if key not in canonical:
+                    canonical[key] = value
+                    terms.append(term)
+        pattern = None
+        if terms:
+            terms.sort(key=lambda term: (-len(term), term))
+            alternation = "|".join(map(re.escape, terms))
+            pattern = re.compile(rf"(?<!\w)(?=({alternation})(?!\w))", self._flags)
+        self._compiled = pattern, canonical
+        self._loaded_at = time.monotonic()
+
+    def reload(self) -> None:
+        """Refresh values immediately, including those supplied by a callable loader."""
+        with self._lock:
+            self._refresh()
+
+    def find_canonical(self, text: str) -> list[tuple[int, int, str, str]]:
+        """Return match spans with their namespace and canonical spelling."""
+        with self._lock:
+            if self._compiled is None or (
+                self._loader is not None
+                and self._ttl is not None
+                and time.monotonic() - self._loaded_at >= self._ttl
+            ):
+                self._refresh()
+            assert self._compiled is not None
+            pattern, canonical = self._compiled
+        if pattern is None:
+            return []
+        spans = [(m.start(1), m.end(1), self._namespace) for m in pattern.finditer(text)]
+        return [(s, e, ns, canonical[self._key(text[s:e])]) for s, e, ns in merge_spans(spans)]
 
     def find(self, text: str) -> list[Span]:
-        with self._lock:
-            if self._loader is not None:
-                self._patterns = self._compile(self._loader())
-                self._loader = None
-            patterns = self._patterns
-        assert patterns is not None
-        return merge_spans(
-            [
-                (match.start(), match.end(), self._namespace)
-                for pattern in patterns
-                for match in pattern.finditer(text)
-            ]
-        )
+        return [(s, e, ns) for s, e, ns, _ in self.find_canonical(text)]
 
 
 def known_values(
@@ -123,10 +182,19 @@ def known_values(
     namespace: str = "person",
     min_length: int = 3,
     case_sensitive: bool = False,
+    aliases: Mapping[str, str] | None = None,
+    ttl: float | None = None,
+    name: str | None = None,
 ) -> KnownValuesRecognizer:
     """Build a recognizer from literal values or a lazy loader."""
     return KnownValuesRecognizer(
-        values, namespace=namespace, min_length=min_length, case_sensitive=case_sensitive
+        values,
+        namespace=namespace,
+        min_length=min_length,
+        case_sensitive=case_sensitive,
+        aliases=aliases,
+        ttl=ttl,
+        name=name,
     )
 
 
@@ -171,4 +239,6 @@ def locale_pack(locale: str) -> RegexRecognizer:
         raise ValueError(
             f"unknown locale {locale!r}; supported locales: {', '.join(locales)}"
         ) from None
-    return RegexRecognizer(patterns)
+    recognizer = RegexRecognizer(patterns)
+    recognizer._locale = locale
+    return recognizer

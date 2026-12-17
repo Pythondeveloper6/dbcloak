@@ -919,7 +919,7 @@ release = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=42.0" },
+    { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=41.0" },
     { name = "django", marker = "extra == 'django'", specifier = ">=4.2" },
     { name = "pydantic", marker = "extra == 'pydantic'", specifier = ">=2.0" },
     { name = "redis", marker = "extra == 'redis'", specifier = ">=5.0" },
@@ -930,7 +930,7 @@ provides-extras = ["crypto", "django", "pydantic", "redis", "sql", "sqlalchemy"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "cryptography", specifier = ">=42.0" },
+    { name = "cryptography", specifier = ">=41.0" },
     { name = "django", specifier = ">=5.1" },
     { name = "fakeredis", specifier = ">=2.20" },
     { name = "mypy", specifier = ">=1.13" },
