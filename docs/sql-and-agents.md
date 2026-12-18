@@ -119,7 +119,15 @@ policy.check_sql(
 Set `strict_tenant_binding=True` to additionally require `params` whenever the tenant
 predicate is a placeholder — without it, a placeholder-shaped tenant predicate is accepted on
 shape alone (named-parameter membership in `tenant_param_names`) if `params` isn't supplied,
-which is weaker than checking the bound value.
+which is weaker than checking the bound value. `strict_tenant_binding=True` also fails closed on
+an ambiguous or mixed parameter style — e.g. a statement that uses both a `%(name)s` placeholder
+and a bare `?` — rejecting it with `SQLGuardError` instead of guessing which style the caller's
+driver actually binds.
+
+The placeholder scanner itself is comment-aware: it skips line comments (`--`, and `#` on
+dialects that use it), `/* ... */` block comments (including nested block comments on dialects
+that support them), and dollar-quoted strings, and it leaves `::` type casts and `@@` system
+variables alone rather than misreading them as bind placeholders.
 
 !!! warning "AST checks complement — they do not replace — DB RLS and parameterized queries"
     `check_sql` (including `require_tenant_column`, `params`, and `strict_tenant_binding`) is
@@ -190,8 +198,8 @@ safe_result = guard_tool_result(s, db_rows, source="orders", format="json", stri
 ```
 
 - A value may be **displayed** to a user (ordinary `s.unmask(...)` at render time, gated by `can_unmask`) without ever being eligible to **flow into a tool call** — `ToolArgPolicy`/`guard_tool_args` is the latter, separate gate, checked against `context.destination` / `context.purpose` and the optional `can_send` callback. `ToolArgPolicy(require_session_id=True)` additionally requires `context.session_id` to match the session's own `session_id`.
-- In `strict` mode (the default), `guard_tool_args` also blocks a *known, already-tokenized raw value* from appearing directly in an argument string or scalar — even with no token present — so a caller can't bypass detokenization controls by passing the raw value itself.
-- `guard_tool_result` masks untrusted tool output before it reaches the model — either structured rows via `source=...`, or free text via `recognizers=`/`scrub_patterns=`/`text_fields=`. Pass `strict=True` to reject unsupported/ambiguous result shapes (e.g. non-string dict keys, bytes) outright instead of falling back to a `"[REDACTED]"` placeholder.
+- In `strict` mode (the default), `guard_tool_args` also blocks a *known, already-tokenized raw value* from appearing directly in an argument string or scalar — even with no token present — so a caller can't bypass detokenization controls by passing the raw value itself. The known-value check matches **exactly**, regardless of length: a short sensitive value such as the integer `7` or the float `7.0` is blocked by its exact string representation, without coercing `bool` into that numeric comparison (so `True`/`False` are never conflated with `1`/`0`). For the separate *substring* match (a known value appearing embedded inside a longer argument string), `ToolArgPolicy.raw_substring_min_length` (default `4`) sets the minimum length a value must have before it's checked as a substring at all — this keeps very short, low-entropy known values from falsely matching inside unrelated longer arguments.
+- `guard_tool_result` masks untrusted tool output before it reaches the model — either structured rows via `source=...`, or free text via `recognizers=`/`scrub_patterns=`/`text_fields=`. Pass `strict=True` to reject unsupported/ambiguous result shapes (e.g. non-string dict keys, bytes) outright instead of falling back to a `"[REDACTED]"` placeholder; `strict=True` is enforced across every rendered, source-backed format (`dicts`, `json`, `markdown`), and the same flag is available directly on `cloak_tool(..., strict=True)`. `max_rows` is still applied to the underlying rows even when `recognizers=`/`scrub_patterns=` are also configured — the row cap and the free-text scrub compose, neither silently disables the other. `format="batch"` is explicitly unsupported together with `recognizers=`/`scrub_patterns=`: passing both raises `PolicyError` rather than silently skipping the scrub, since the batch envelope isn't rendered text `guard_tool_result` can scrub.
 - Wire both into `cloak_tool`: `s.cloak_tool(arg_policy=policy, context=context, ...)` runs `guard_tool_args` on entry and `guard_tool_result` on exit automatically.
 - `context` fields (`tenant_id`, `actor_id`, `session_id`, `destination`, `purpose`) must come from your own trusted application/session state — never from LLM output or other untrusted input.
 
@@ -268,7 +276,7 @@ safe_message = sanitize_exception(exc, sessions=[s], code="ORDERS_TOOL_ERROR")
 safe_payload = sanitize_telemetry({"user_id": 42, "password": "hunter2", "note": raw_email}, sessions=[s])
 ```
 
-- `RedactingFilter` pulls known raw values live from each attached session's vault (`session._vault.list_records(...)`) on every record it filters, so newly-tokenized values are covered without re-registering them; it also strips sensitive dict keys (`password`, `api_key`, `ssn`, `raw_value`, ...) from extra log record attributes.
+- `RedactingFilter` pulls known raw values live from each attached session's vault (`session._vault.list_records(...)`) on every record it filters, so newly-tokenized values are covered without re-registering them; it also strips sensitive dict keys (`password`, `api_key`, `ssn`, `raw_value`, ...) from extra log record attributes. It also redacts exact, known-sensitive non-bool numeric values (`int`/`float`) — discovered from an attached session's vault or passed explicitly via `numeric_values=` — wherever they appear in structured `extra` attributes, matching the literal value exactly rather than scanning for digits inside larger numbers or strings, while leaving unrelated numeric metrics/counts and booleans untouched. `sanitize_telemetry` accepts the same `numeric_values=` for payloads headed to a metrics/APM sink.
 - `sanitize_exception` walks `__cause__`/`__context__` and returns a short redacted chain; pass `code=...` to collapse it to just `"[CODE] ExceptionType"` with no message text at all (what `cloak_tool` does by default).
 - `sanitize_telemetry` recursively copies a payload, redacting sensitive keys and any known values/patterns, without mutating the original.
 - `HashChainedAuditSink` appends SHA-256 hash-chained JSONL audit entries (each links to the previous entry's hash), so a tampered or deleted entry is detectable; verify a stored log with `HashChainedAuditSink.verify_chain(entries)`.

@@ -56,6 +56,12 @@ enforce tenant isolation at the database/RLS layer too." `check_sql(params=..., 
 its actual runtime value, and tracks tenant qualification across multi-table statements,
 subqueries, and CTEs — but it still only validates SQL text and (optionally) its bound
 parameters; it does not execute the query or see the database's own access-control layer.
+Its placeholder scan is comment-aware (it skips line comments, `/* ... */` block comments
+including nested ones, and dollar-quoted strings, and leaves `::` casts and `@@` sysvars alone
+rather than misreading them as placeholders), but when a statement mixes more than one
+placeholder style (e.g. a `%(name)s` placeholder alongside a `?`) `check_sql` fails closed and
+rejects the query as ambiguous under `strict_tenant_binding=True` rather than guessing which
+style the caller's driver actually uses.
 `RetrievalGuard` similarly only filters and masks documents/items that have already been fetched
 into process memory — it does not, and cannot, prevent the underlying retrieval call (a database
 query, a vector-store lookup, a mailbox fetch) from running in the first place; that fetch-time
@@ -72,24 +78,55 @@ underlying database or vault storage.
   formatting, and traceback output. It cannot stop a debugger or any privileged in-process code
   from reading the object's actual attributes directly — redacted `repr`/`str` is a
   printing-time safeguard, not memory isolation.
-- **`HashChainedAuditSink`** detects tampering or truncation relative to its own recorded
-  sequence, and (`on_existing="resume" | "error"`) refuses to silently reset the hash chain on
-  restart. It cannot prevent a full-file rewrite by an adversary who already has write access to
-  the underlying log file, unless the chain is anchored to an external, append-only store it
-  does not itself provide. It is thread-safe within a single process; it does not coordinate a
-  file lock across multiple processes writing the same log.
+- **`HashChainedAuditSink`** detects tampering of any entry that remains in the log — each entry
+  hashes the previous one, so editing or reordering an existing entry breaks the chain from that
+  point forward, and `verify_chain` reports the break. **A valid remaining prefix of the chain
+  cannot, by itself, prove that a valid trailing suffix was not deleted**: an adversary with write
+  access to the log file can truncate the file after any entry, leaving a shorter chain that still
+  verifies cleanly — the hash chain only links entries that are present, it says nothing about
+  entries that used to exist and were removed. The same blind spot applies to a complete rewrite
+  of the file starting from a fresh, internally-consistent chain. Detecting either silent suffix
+  truncation or a full chain rewrite requires something `HashChainedAuditSink` does not itself
+  provide: a **trusted external checkpoint/anchor** — e.g. periodically signing and storing the
+  current head hash somewhere outside the log file (a separate system, a write-once store, a
+  co-signed ledger) so a later verification can detect that the log's current head no longer
+  matches the last known-good anchor — or writing to an **append-only external store** (WORM
+  storage, an external log-shipping pipeline with its own retention guarantees) instead of, or in
+  addition to, the local file. `dbcloak` does not ship either of these; `HashChainedAuditSink` is
+  tamper-*evident* for entries it still has, not tamper-*proof*, and it is not a cryptographic or
+  regulatory certification of audit-log integrity. It is thread-safe within a single process; it
+  does not coordinate a file lock across multiple processes writing the same log — a second
+  process writing concurrently can interleave or corrupt the chain, which `HashChainedAuditSink`
+  does not detect or prevent.
 - **`guard_tool_args`/`guard_tool_result`** trust the `ToolContext` fields (`tenant_id`,
   `actor_id`, `session_id`, `destination`, `purpose`) given to them by the calling application —
   they must come from trusted application code, never be derived from LLM output, since
   `guard_tool_args` has no way to independently verify them. `guard_tool_result(..., strict=True)`
-  rejects unsupported/ambiguous result shapes outright rather than guessing.
+  rejects unsupported/ambiguous result shapes outright rather than guessing. `max_rows` is still
+  enforced on structured source-backed rows even when `recognizers=`/`scrub_patterns=` are also
+  configured — the row cap and the free-text scrub compose rather than one silently disabling the
+  other. `format="batch"` cannot be combined with `recognizers=`/`scrub_patterns=`: `guard_tool_result`
+  and `cloak_tool` raise `PolicyError` for that combination rather than silently skipping the
+  free-text scrub, because the batch envelope's shape is not one `guard_tool_result` scrubs text
+  inside of. `ToolArgPolicy` blocks a known sensitive value by **exact match**, including short
+  integers/floats and their exact string representation (e.g. a tenant ID of `7` or `7.0`), without
+  coercing `bool` into that numeric comparison (`True`/`False` are never treated as equal to `1`/`0`
+  for this check); `raw_substring_min_length` (default `4`) is a separate, configurable floor below
+  which a value is only ever checked by exact match, never as a substring — this avoids `ToolArgPolicy`
+  flagging every argument that happens to contain a short, low-entropy known value (e.g. a raw value
+  of `"ab"`) as a match.
 - **`RedactingFilter`** redacts sensitive dict keys (`password`, `api_key`, `ssn`, `raw_value`,
   …) recursively through a log record's `extra` attributes, and redacts `stack_info` the same
   way it redacts an exception message; it fails closed (substituting a placeholder) if filtering
   itself raises, rather than letting an unredacted record through. Removing a value from a
   session (`forget()`/`remove_session()`) stops the filter from redacting that value — or
   recognizing it at all — for *future* records; it cannot retroactively scrub a value out of log
-  lines already written and shipped to an external sink.
+  lines already written and shipped to an external sink. `RedactingFilter`/`sanitize_telemetry`
+  also redact exact, known-sensitive non-bool numeric values (`int`/`float`) discovered on an
+  attached session or passed explicitly via `numeric_values=`, in structured `extra`/telemetry
+  payloads — but only an exact match on the literal value; it is not a general-purpose numeric PII
+  detector and will not catch a sensitive number embedded in a larger string or transformed before
+  logging. Unrelated numeric metrics, counts, and booleans are left untouched.
 
 ## Not a general prompt-injection firewall
 
