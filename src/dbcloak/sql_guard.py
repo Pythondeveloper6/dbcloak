@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import TYPE_CHECKING, Any
 
 from dbcloak.exceptions import SQLGuardError
@@ -19,7 +20,20 @@ def check_sql(
     dialect: str | None = None,
     read_only: bool = True,
     allow_star: bool = False,
+    require_tenant_column: str | None = None,
+    trusted_tenant_id: str | None = None,
+    tenant_param_names: Collection[str] = (),
 ) -> None:
+    """Raise SQLGuardError if the statement violates this policy.
+
+    When ``require_tenant_column`` is set, every ``SELECT`` branch of the parsed
+    statement must have a top-level ``WHERE ... AND`` conjunct that pins the tenant
+    column to ``trusted_tenant_id`` (as a literal) or to a trusted bind parameter.
+
+    This is defense-in-depth AST validation only: it does NOT replace database
+    Row-Level Security (RLS), parameterized queries, or application-level
+    authorization. Always enforce tenant isolation at the database/RLS layer too.
+    """
     try:
         import sqlglot
         from sqlglot import expressions as exp
@@ -168,3 +182,65 @@ def check_sql(
             for rules in candidates
         ):
             raise SQLGuardError("Wildcard SQL selection includes dropped columns")
+
+    if require_tenant_column is not None:
+        if trusted_tenant_id is None or not str(trusted_tenant_id).strip():
+            raise SQLGuardError("trusted_tenant_id is required when require_tenant_column is set")
+        parts = require_tenant_column.split(".")
+        target_column = parts[-1].casefold()
+        target_table = parts[0].casefold() if len(parts) > 1 else None
+        trusted = str(trusted_tenant_id)
+
+        def flatten_and(node: Any) -> list[Any]:
+            if isinstance(node, exp.And):
+                return flatten_and(node.left) + flatten_and(node.right)
+            if isinstance(node, exp.Paren):
+                return flatten_and(node.this)
+            return [node]
+
+        def literal_matches(literal: Any) -> bool:
+            text = literal.this
+            if str(text) == trusted:
+                return True
+            try:
+                return int(text) == int(trusted)
+            except (TypeError, ValueError):
+                return False
+
+        def placeholder_name(node: Any) -> str | None:
+            value = getattr(node, "this", None)
+            return str(value) if isinstance(value, str) and value else None
+
+        def classify(conjunct: Any) -> str | None:
+            if not isinstance(conjunct, exp.EQ):
+                return None
+            sides = (conjunct.left, conjunct.right)
+            column = next((s for s in sides if isinstance(s, exp.Column)), None)
+            if column is None:
+                return None
+            if column.name.casefold() != target_column:
+                return None
+            if target_table is not None and column.table.casefold() != target_table:
+                return None
+            value_node = sides[1] if sides[0] is column else sides[0]
+            if isinstance(value_node, exp.Literal):
+                return "match" if literal_matches(value_node) else "mismatch"
+            if isinstance(value_node, (exp.Placeholder, exp.Parameter)):
+                if tenant_param_names:
+                    name = placeholder_name(value_node)
+                    return "match" if name in tenant_param_names else None
+                return "match"
+            return None
+
+        selects = list(statement.find_all(exp.Select))
+        if not selects:
+            raise SQLGuardError("Tenant-bound query must contain a SELECT statement")
+        for select in selects:
+            where = select.args.get("where")
+            if where is None:
+                raise SQLGuardError("Tenant-bound query requires a WHERE clause")
+            results = [classify(c) for c in flatten_and(where.this)]
+            if "mismatch" in results:
+                raise SQLGuardError("Cross-tenant SQL query rejected")
+            if "match" not in results:
+                raise SQLGuardError("Tenant-bound query is missing a tenant filter")

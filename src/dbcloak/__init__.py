@@ -36,8 +36,23 @@ from dbcloak.recognizers import (
     known_values,
     locale_pack,
 )
+from dbcloak.retrieval import (
+    DEFAULT_METADATA_TEXT_FIELDS,
+    RetrievalAuthorizer,
+    RetrievalContext,
+    RetrievalGuard,
+    RetrievedItem,
+)
 from dbcloak.testing import FidelityReport, fidelity_check
-from dbcloak.tools import SanitizedToolError, ToolRegistry, ToolSpec
+from dbcloak.tools import (
+    SanitizedToolError,
+    ToolArgPolicy,
+    ToolContext,
+    ToolRegistry,
+    ToolSpec,
+    guard_tool_args,
+    guard_tool_result,
+)
 from dbcloak.types import (
     AuditEvent,
     AuditHook,
@@ -53,6 +68,7 @@ from dbcloak.vault_redis import RedisVault
 from dbcloak.vault_sql import DBAPIVault, SQLAlchemyVault
 
 __all__ = [
+    "DEFAULT_METADATA_TEXT_FIELDS",
     "DEFAULT_SENSITIVE_KEYS",
     "AESGCMCipher",
     "AdapterError",
@@ -79,6 +95,10 @@ __all__ = [
     "RedactingFilter",
     "RedisVault",
     "RegexRecognizer",
+    "RetrievalAuthorizer",
+    "RetrievalContext",
+    "RetrievalGuard",
+    "RetrievedItem",
     "RowLimitExceeded",
     "SQLAlchemyMetadataReader",
     "SQLAlchemyVault",
@@ -90,6 +110,8 @@ __all__ = [
     "SourceAdapter",
     "TokenRecord",
     "TokenResolutionError",
+    "ToolArgPolicy",
+    "ToolContext",
     "ToolRegistry",
     "ToolSpec",
     "UnauthorizedUnmaskError",
@@ -98,6 +120,8 @@ __all__ = [
     "VaultError",
     "__version__",
     "fidelity_check",
+    "guard_tool_args",
+    "guard_tool_result",
     "known_values",
     "locale_pack",
     "safe_repr",

@@ -6,7 +6,7 @@ import dataclasses
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from dbcloak.exceptions import PolicyError, SchemaDriftError
@@ -264,11 +264,28 @@ class Policy:
         dialect: str | None = None,
         read_only: bool = True,
         allow_star: bool = False,
+        require_tenant_column: str | None = None,
+        trusted_tenant_id: str | None = None,
+        tenant_param_names: Collection[str] = (),
     ) -> None:
-        """Raise SQLGuardError if the statement violates this policy."""
+        """Raise SQLGuardError if the statement violates this policy.
+
+        ``require_tenant_column``/``trusted_tenant_id``/``tenant_param_names`` add
+        defense-in-depth tenant-filter AST validation; see ``sql_guard.check_sql``.
+        This does NOT replace database Row-Level Security (RLS) or parameterized queries.
+        """
         from dbcloak.sql_guard import check_sql
 
-        check_sql(self, sql, dialect=dialect, read_only=read_only, allow_star=allow_star)
+        check_sql(
+            self,
+            sql,
+            dialect=dialect,
+            read_only=read_only,
+            allow_star=allow_star,
+            require_tenant_column=require_tenant_column,
+            trusted_tenant_id=trusted_tenant_id,
+            tenant_param_names=tenant_param_names,
+        )
 
     def fields_for(self, source: SourceKey) -> tuple[list[str], dict[str, list[str]]]:
         """Return (non-dropped top-level fields, {relation: its non-dropped fields}).
