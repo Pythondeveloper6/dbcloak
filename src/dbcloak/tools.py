@@ -52,8 +52,9 @@ class ToolArgPolicy:
     allowed_destinations: Collection[str] | None = None
     allowed_purposes: Collection[str] | None = None
     strict: bool = True
-    can_send: Callable[[ToolContext, str, str], bool] | None = None
+    can_send: Callable[..., bool] | None = None
     max_depth: int = 16
+    require_session_id: bool = False
 
 
 def guard_tool_args(
@@ -66,6 +67,11 @@ def guard_tool_args(
     """Restore only tokens authorized for a trusted destination, purpose and path."""
     if policy.strict and context is None:
         raise UnauthorizedUnmaskError("tool context is required")
+    session_actor = getattr(session, "actor_id", None)
+    if session_actor is not None and (context is None or context.actor_id != session_actor):
+        raise UnauthorizedUnmaskError("tool context actor does not match session")
+    if policy.require_session_id and (context is None or context.session_id != session.session_id):
+        raise UnauthorizedUnmaskError("tool context does not match session")
     if context is not None:
         if context.tenant_id != session.tenant_id or (
             context.session_id is not None and context.session_id != session.session_id
@@ -80,6 +86,36 @@ def guard_tool_args(
             raise UnauthorizedUnmaskError("tool purpose is not permitted")
     if not isinstance(args, Mapping):
         raise PolicyError("tool arguments must be a mapping")
+    records = (
+        tuple(
+            session._vault.list_records(tenant_id=session.tenant_id, session_id=session.session_id)
+        )
+        if policy.strict
+        else ()
+    )
+
+    def check_raw(segment: Any, path: str) -> None:
+        for record in records:
+            raw = record.raw_value
+            if isinstance(segment, str):
+                if isinstance(raw, str) and raw:
+                    if (len(raw) >= 4 and raw in segment) or (len(raw) < 4 and raw == segment):
+                        raise UnauthorizedUnmaskError(
+                            "protected raw value is not permitted in tool argument"
+                        )
+                elif type(raw) in (int, float) and len(str(raw)) >= 4 and str(raw) in segment:
+                    raise UnauthorizedUnmaskError(
+                        "protected raw value is not permitted in tool argument"
+                    )
+            elif (
+                type(segment) in (int, float)
+                and type(raw) in (int, float)
+                and len(str(raw)) >= 4
+                and segment == raw
+            ):
+                raise UnauthorizedUnmaskError(
+                    "protected raw value is not permitted in tool argument"
+                )
 
     def declared(path: str) -> bool:
         return path in policy.paths or any(
@@ -90,36 +126,56 @@ def guard_tool_args(
         if depth > policy.max_depth:
             raise PolicyError("tool arguments exceed maximum depth")
         if policy.strict and path and not declared(path):
-            raise PolicyError(f"unknown tool argument path {path!r}")
+            raise PolicyError("unknown tool argument path")
         if isinstance(value, str):
             matches = list(TOKEN_RE.finditer(value))
             if not matches:
+                check_raw(value, path)
                 return value
             allowed = policy.paths.get(path)
             pieces: list[str] = []
             pos = 0
             whole: Any = None
             for match in matches:
+                check_raw(value[pos : match.start()], path)
                 namespace = match[1]
                 if allowed is None or namespace not in allowed:
                     raise UnauthorizedUnmaskError("token is not permitted at tool argument path")
                 if context is None:
                     raise UnauthorizedUnmaskError("tool context is required for token restoration")
+                record = session._lookup(match[0])
+                if record is None or record.namespace != namespace:
+                    raise TokenResolutionError("unknown tool argument token")
                 if policy.can_send is not None:
                     try:
-                        permitted = policy.can_send(context, namespace, path)
+                        parameters = inspect.signature(policy.can_send).parameters.values()
+                        accepts_metadata = (
+                            any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in parameters)
+                            or sum(
+                                p.kind
+                                in (
+                                    inspect.Parameter.POSITIONAL_ONLY,
+                                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                )
+                                for p in parameters
+                            )
+                            >= 4
+                        )
+                        permitted = (
+                            policy.can_send(context, namespace, path, record.metadata)
+                            if accepts_metadata
+                            else policy.can_send(context, namespace, path)
+                        )
                     except Exception:
                         permitted = False
                     if not permitted:
                         raise UnauthorizedUnmaskError("tool send is not permitted")
-                record = session._lookup(match[0])
-                if record is None or record.namespace != namespace:
-                    raise TokenResolutionError("unknown tool argument token")
                 whole = record.raw_value
                 pieces.extend((value[pos : match.start()], str(whole)))
                 pos = match.end()
             if len(matches) == 1 and matches[0].span() == (0, len(value)):
                 return whole
+            check_raw(value[pos:], path)
             pieces.append(value[pos:])
             return "".join(pieces)
         if isinstance(value, Mapping):
@@ -127,14 +183,18 @@ def guard_tool_args(
             for key, item in value.items():
                 if not isinstance(key, str):
                     raise PolicyError("tool argument keys must be strings")
+                if policy.strict and any(c in key for c in ".[ ]" if c != " "):
+                    raise PolicyError("tool argument key contains reserved path syntax")
                 if TOKEN_RE.search(key):
                     raise PolicyError("tool argument keys cannot contain tokens")
+                check_raw(key, path)
                 child = f"{path}.{key}" if path else key
                 out[key] = walk(item, child, depth + 1)
             return out
         if isinstance(value, (list, tuple)):
             return [walk(item, f"{path}[]", depth + 1) for item in value]
         if value is None or isinstance(value, (bool, int, float)):
+            check_raw(value, path)
             return value
         raise PolicyError("unsupported tool argument type")
 
@@ -150,19 +210,11 @@ def guard_tool_result(
     scrub_patterns: Sequence[re.Pattern[str] | str] = (),
     format: OutputFormat = "json",
     text_fields: Collection[str] | None = None,
+    strict: bool = False,
 ) -> Any:
     """Mask untrusted tool output before it enters model context."""
     if result is None:
         return None
-    if source is not None:
-        batch = session.mask(result, source=source)
-        if format == "batch":
-            return batch
-        if format == "markdown":
-            return batch.to_markdown()
-        if format == "dicts":
-            return batch.to_dicts()
-        return batch.to_json()
 
     def clean(text: str) -> str:
         masked = session.mask_text(text, recognizers=recognizers)
@@ -175,13 +227,36 @@ def guard_tool_result(
             raise PolicyError("tool result exceeds maximum depth")
         if isinstance(value, str):
             return clean(value) if text_fields is None or field_name in text_fields else value
+        if isinstance(value, (bytes, bytearray)):
+            if strict:
+                raise PolicyError("unsupported tool result type")
+            return clean(value.decode("utf-8", errors="replace"))
         if isinstance(value, Mapping):
-            return {k: walk(v, depth + 1, str(k)) for k, v in value.items()}
+            if strict and any(not isinstance(k, str) for k in value):
+                raise PolicyError("tool result keys must be strings")
+            return {clean(str(k)): walk(v, depth + 1, str(k)) for k, v in value.items()}
         if isinstance(value, (list, tuple)):
             items = [walk(v, depth + 1, field_name) for v in value]
             return tuple(items) if isinstance(value, tuple) else items
-        return value
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        if strict:
+            raise PolicyError("unsupported tool result type")
+        return "[REDACTED]"
 
+    if source is not None:
+        batch = session.mask(result, source=source)
+        # Batch objects retain their structured form; only rendered formats get extra scrubbing.
+        if format == "batch":
+            return batch
+        rendered = (
+            batch.to_markdown()
+            if format == "markdown"
+            else batch.to_dicts()
+            if format == "dicts"
+            else batch.to_json()
+        )
+        return walk(rendered, 0) if (recognizers or scrub_patterns) else rendered
     return walk(result, 0)
 
 
@@ -206,9 +281,14 @@ class ToolSpec:
     def _render(self, session: MaskSession, result: Any) -> Any:
         if result is None:
             return None
-        if self.source is None and (self.recognizers or self.scrub_patterns):
+        if self.recognizers or self.scrub_patterns:
             return guard_tool_result(
-                session, result, recognizers=self.recognizers, scrub_patterns=self.scrub_patterns
+                session,
+                result,
+                source=self.source,
+                recognizers=self.recognizers,
+                scrub_patterns=self.scrub_patterns,
+                format=self.output,
             )
         batch = session.mask(result, source=self.source, max_rows=self.max_rows)
         if self.output == "batch":

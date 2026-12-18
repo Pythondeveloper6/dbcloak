@@ -10,7 +10,7 @@ import threading
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 
 from dbcloak.types import AuditEvent
 
@@ -78,6 +78,8 @@ def _copy(
         return placeholder
     if isinstance(value, str):
         return _redact(value, values, patterns, placeholder)
+    if isinstance(value, (bytes, bytearray)):
+        return _redact(value.decode("utf-8", errors="replace"), values, patterns, placeholder)
     if isinstance(value, Mapping):
         if id(value) in seen:
             return placeholder
@@ -90,7 +92,7 @@ def _copy(
         }
         seen.remove(id(value))
         return result
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple, set, frozenset)):
         if id(value) in seen:
             return placeholder
         seen.add(id(value))
@@ -99,7 +101,9 @@ def _copy(
         ]
         seen.remove(id(value))
         return tuple(parts) if isinstance(value, tuple) else parts
-    return value
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return f"<{type(value).__name__} {placeholder}>"
 
 
 class RedactingFilter(logging.Filter):
@@ -113,18 +117,20 @@ class RedactingFilter(logging.Filter):
         patterns: Iterable[re.Pattern[str] | str] = (),
         placeholder: str = "[REDACTED]",
         min_length: int = 4,
+        sensitive_keys: Collection[str] = DEFAULT_SENSITIVE_KEYS,
     ) -> None:
         super().__init__()
         self._lock = threading.RLock()
-        self._values = set(values)
+        self._static_values = set(values)
         self._sessions = list(sessions)
-        self._patterns = tuple(patterns)
+        self._patterns = tuple(re.compile(p) if isinstance(p, str) else p for p in patterns)
+        self._sensitive_keys = frozenset(k.lower() for k in sensitive_keys)
         self.placeholder = placeholder
         self.min_length = min_length
 
     def add_value(self, value: str) -> None:
         with self._lock:
-            self._values.add(value)
+            self._static_values.add(value)
 
     def add_session(self, session: Any) -> None:
         with self._lock:
@@ -138,56 +144,68 @@ class RedactingFilter(logging.Filter):
     def __repr__(self) -> str:
         with self._lock:
             return (
-                f"RedactingFilter(values={len(self._values)}, "
+                f"RedactingFilter(values={len(self._static_values)}, "
                 f"sessions={len(self._sessions)}, patterns={len(self._patterns)})"
             )
 
     def filter(self, record: logging.LogRecord) -> bool:
-        with self._lock:
-            discovered, failed = _session_values(self._sessions)
-            self._values.update(discovered)
-            values = set(self._values)
-            patterns = self._patterns
-        if failed:
+        try:
+            with self._lock:
+                discovered, failed = _session_values(self._sessions)
+                values = self._static_values | discovered
+                patterns = self._patterns
+            if failed:
+                raise RuntimeError("session value lookup failed")
+            try:
+                message = record.getMessage()
+            except Exception:
+                message = self.placeholder
+            record.msg = _redact(message, values, patterns, self.placeholder, self.min_length)
+            record.args = ()
+            if record.exc_info is not None:
+                record.exc_text = (
+                    sanitize_exception(
+                        record.exc_info[1],
+                        values=values,
+                        patterns=patterns,
+                        placeholder=self.placeholder,
+                    )
+                    if record.exc_info[1] is not None
+                    else self.placeholder
+                )
+                record.exc_info = None
+            elif record.exc_text is not None:
+                record.exc_text = _redact(
+                    record.exc_text, values, patterns, self.placeholder, self.min_length
+                )
+            if record.stack_info is not None:
+                record.stack_info = (
+                    _redact(record.stack_info, values, patterns, self.placeholder, self.min_length)
+                    if isinstance(record.stack_info, str)
+                    else self.placeholder
+                )
+            for key in record.__dict__.keys() - _STANDARD_FIELDS:
+                record.__dict__[key] = (
+                    self.placeholder
+                    if key.lower() in self._sensitive_keys
+                    else _copy(
+                        record.__dict__[key],
+                        values,
+                        patterns,
+                        self.placeholder,
+                        self._sensitive_keys,
+                        32,
+                        set(),
+                    )
+                )
+        except Exception:
             record.msg = self.placeholder
             record.args = ()
             record.exc_info = None
             record.exc_text = self.placeholder
+            record.stack_info = self.placeholder
             for key in record.__dict__.keys() - _STANDARD_FIELDS:
                 record.__dict__[key] = self.placeholder
-            return True
-        try:
-            message = record.getMessage()
-        except Exception:
-            message = self.placeholder
-        record.msg = _redact(message, values, patterns, self.placeholder, self.min_length)
-        record.args = ()
-        if record.exc_info is not None:
-            record.exc_text = (
-                sanitize_exception(
-                    record.exc_info[1],
-                    values=values,
-                    patterns=patterns,
-                    placeholder=self.placeholder,
-                )
-                if record.exc_info[1] is not None
-                else self.placeholder
-            )
-            record.exc_info = None
-        elif record.exc_text is not None:
-            record.exc_text = _redact(
-                record.exc_text, values, patterns, self.placeholder, self.min_length
-            )
-        for key in record.__dict__.keys() - _STANDARD_FIELDS:
-            record.__dict__[key] = _copy(
-                record.__dict__[key],
-                values,
-                patterns,
-                self.placeholder,
-                DEFAULT_SENSITIVE_KEYS,
-                32,
-                set(),
-            )
         return True
 
 
@@ -277,13 +295,43 @@ def sanitize_telemetry(
 
 
 class HashChainedAuditSink:
-    """Append structured events to a SHA-256 linked JSONL stream."""
+    """Append SHA-256 linked JSONL events. Thread-safe for one process/single writer.
 
-    def __init__(self, target: str | Path | list[str] | TextIO) -> None:
+    Verification covers the recorded sequence, not a full-file rewrite without an external anchor.
+    There is no multiprocess lock.
+    """
+
+    def __init__(
+        self,
+        target: str | Path | list[str] | TextIO,
+        *,
+        on_existing: Literal["resume", "error"] = "resume",
+    ) -> None:
+        if on_existing not in ("resume", "error"):
+            raise ValueError("invalid on_existing mode")
         self._target = target
         self._lock = threading.Lock()
         self._seq = 0
         self._previous = _GENESIS
+        if (
+            isinstance(target, (str, Path))
+            and Path(target).exists()
+            and Path(target).stat().st_size > 0
+        ):
+            if on_existing == "error":
+                raise ValueError("audit log target already exists and is non-empty")
+            try:
+                content = Path(target).read_text(encoding="utf-8")
+                if not content.endswith("\n"):
+                    raise ValueError("incomplete final line")
+                lines = [line for line in content.splitlines() if line.strip()]
+                if not self.verify_chain(lines):
+                    raise ValueError("invalid chain")
+                last = json.loads(lines[-1])
+                self._seq = last["seq"]
+                self._previous = last["entry_hash"]
+            except (OSError, UnicodeError, ValueError, KeyError, IndexError, TypeError) as exc:
+                raise ValueError("existing audit log failed chain verification") from exc
 
     def __call__(self, event: AuditEvent) -> None:
         with self._lock:

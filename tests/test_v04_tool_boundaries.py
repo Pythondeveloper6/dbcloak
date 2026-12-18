@@ -126,6 +126,94 @@ def test_result_guard_scrubs_nested_text_and_rows(setup):
     )
 
 
+def test_raw_values_and_provenance(setup):
+    session, row = setup
+    context = ToolContext(tenant_id="tenant")
+    policy = ToolArgPolicy(paths={"email": {"email"}, "note": set()})
+    assert guard_tool_args(session, {"email": "public text"}, policy=policy, context=context) == {
+        "email": "public text"
+    }
+    assert guard_tool_args(session, {"email": row["email"]}, policy=policy, context=context) == {
+        "email": "ada@example.test"
+    }
+    for payload in (
+        {"email": "ada@example.test"},
+        {"note": "ada@example.test"},
+        {"email": f"{row['email']} plus 555-1000"},
+    ):
+        with pytest.raises(UnauthorizedUnmaskError, match="protected raw value"):
+            guard_tool_args(session, payload, policy=policy, context=context)
+    for key in ("a.b", "items[]"):
+        with pytest.raises(PolicyError) as exc:
+            guard_tool_args(session, {key: "x"}, policy=policy, context=context)
+        assert key not in str(exc.value)
+    numeric_session = Masker(Policy({"pay": {"salary": t.token("salary")}})).session(
+        tenant_id="tenant"
+    )
+    numeric_session.mask([{"salary": 2500}], source="pay")
+    with pytest.raises(UnauthorizedUnmaskError):
+        guard_tool_args(numeric_session, {"note": 2500}, policy=policy, context=context)
+
+
+def test_actor_session_and_metadata_callbacks(setup):
+    session, row = setup
+    session.actor_id = "owner"
+    policy = ToolArgPolicy(paths={"email": {"email"}}, require_session_id=True)
+    with pytest.raises(UnauthorizedUnmaskError):
+        guard_tool_args(
+            session, {"email": row["email"]}, policy=policy, context=ToolContext(tenant_id="tenant")
+        )
+    context = ToolContext(tenant_id="tenant", actor_id="owner", session_id=session.session_id)
+    seen = []
+
+    def callback(c, n, p, m):
+        seen.append(m)
+        return True
+
+    assert (
+        guard_tool_args(
+            session,
+            {"email": row["email"]},
+            policy=ToolArgPolicy(paths=policy.paths, can_send=callback),
+            context=context,
+        )["email"]
+        == "ada@example.test"
+    )
+    assert seen
+    assert (
+        guard_tool_args(
+            session,
+            {"email": row["email"]},
+            policy=ToolArgPolicy(paths=policy.paths, can_send=lambda c, n, p: True),
+            context=context,
+        )["email"]
+        == "ada@example.test"
+    )
+
+
+def test_result_keys_objects_bytes_and_source_scrub(setup):
+    session, _ = setup
+    clean = guard_tool_result(
+        session, {"ada@example.test": b"SECRET", "item": object()}, scrub_patterns=["SECRET"]
+    )
+    assert "ada@example.test" not in str(clean)
+    assert clean["item"] == "[REDACTED]"
+    with pytest.raises(PolicyError):
+        guard_tool_result(session, {1: "x"}, strict=True)
+    with pytest.raises(PolicyError):
+        guard_tool_result(session, object(), strict=True)
+    with pytest.raises(PolicyError):
+        guard_tool_result(session, b"x", strict=True)
+    output = guard_tool_result(
+        session,
+        [{"email": "ada@example.test", "phone": "SECRET"}],
+        source="users",
+        format="dicts",
+        scrub_patterns=["SECRET"],
+    )
+    assert "SECRET" not in str(output)
+
+
 def test_sanitize_full_lifecycle(setup):
     session, _ = setup
 

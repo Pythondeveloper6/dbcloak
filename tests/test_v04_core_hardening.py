@@ -499,3 +499,31 @@ def test_audit_event_defaults_are_backwards_compatible() -> None:
     event = AuditEvent(event_type="mask", session_id="s", tenant_id=None, actor_id=None, source="r")
     assert event.request_id is None
     assert event.latency_ms is None
+
+
+# -- R06: Masker.session(actor_id=...) / MaskSession.actor_id ---------------------------------
+
+
+def test_session_actor_id_defaults_to_none_and_is_backwards_compatible() -> None:
+    masker = Masker(_policy())
+    session = masker.session(session_id="s1", tenant_id="t1")
+    assert session.actor_id is None
+
+
+def test_session_actor_id_is_stored_from_caller() -> None:
+    masker = Masker(_policy())
+    session = masker.session(session_id="s1", tenant_id="t1", actor_id="alice")
+    assert session.actor_id == "alice"
+
+
+def test_cross_actor_same_tenant_retrieval_denied() -> None:
+    from dbcloak.retrieval import RetrievalContext, RetrievalGuard, RetrievedItem
+
+    masker = Masker(Policy({"docs": {"body": t.keep()}}))
+    session = masker.session(session_id="s1", tenant_id="tenant-a", actor_id="alice")
+    ctx = RetrievalContext(tenant_id="tenant-a", actor_id="bob")
+    guard = RetrievalGuard()
+    item = RetrievedItem(item_id="d1", content="hello", tenant_id="tenant-a")
+
+    with pytest.raises(UnauthorizedUnmaskError):
+        guard.protect_documents(session, ctx, [item])

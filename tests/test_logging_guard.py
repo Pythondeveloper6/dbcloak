@@ -5,6 +5,8 @@ import json
 import logging
 import re
 
+import pytest
+
 from dbcloak import Masker, Policy, transforms
 from dbcloak.logging_guard import (
     HashChainedAuditSink,
@@ -103,3 +105,71 @@ def test_audit_chain():
     assert not HashChainedAuditSink.verify_chain(tampered)
     assert not HashChainedAuditSink.verify_chain(lines[1:])
     assert not HashChainedAuditSink.verify_chain(list(reversed(lines)))
+
+
+def test_filter_extra_stack_and_lifetime():
+    session = _session()
+    guard = RedactingFilter(sessions=[session])
+    record = logging.makeLogRecord(
+        {"msg": "hello", "password": "unknown-secret", "stack_info": RAW}
+    )
+    assert guard.filter(record)
+    assert record.password == "[REDACTED]"
+    assert RAW not in record.stack_info
+    guard.remove_session(session)
+    record = logging.makeLogRecord({"msg": RAW})
+    guard.filter(record)
+    assert record.msg == RAW
+    with pytest.raises(re.error):
+        RedactingFilter(patterns=["["])
+
+
+def test_handler_fails_closed_on_vault_failure():
+    from io import StringIO
+
+    class BrokenVault:
+        def list_records(self, **kwargs):
+            raise RuntimeError("vault failed")
+
+    class BrokenSession:
+        _vault = BrokenVault()
+        tenant_id = None
+        session_id = "broken"
+
+    stream = StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(RedactingFilter(sessions=[BrokenSession()]))
+    logger = logging.getLogger("dbcloak.broken-vault")
+    logger.addHandler(handler)
+    try:
+        logger.error("secret", extra={"password": "unknown-secret"})
+        assert "secret" not in stream.getvalue()
+        assert "[REDACTED]" in stream.getvalue()
+    finally:
+        logger.removeHandler(handler)
+
+
+def test_telemetry_unsupported_and_bytes():
+    clean = sanitize_telemetry(
+        {"bytes": RAW.encode(), "obj": object(), "metrics": [3, True], "set": {RAW}}, values=[RAW]
+    )
+    assert RAW not in repr(clean)
+    assert clean["metrics"] == [3, True]
+    assert "[REDACTED]" in clean["obj"]
+    assert RAW not in safe_repr(object())
+
+
+def test_audit_resume_and_corruption(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    sink = HashChainedAuditSink(path)
+    masker = Masker(Policy({"people": {"email": transforms.token("email")}}), on_event=sink)
+    masker.session(session_id="first").mask([{"email": RAW}], source="people")
+    resumed = HashChainedAuditSink(path)
+    masker = Masker(Policy({"people": {"email": transforms.token("email")}}), on_event=resumed)
+    masker.session(session_id="second").mask([{"email": RAW}], source="people")
+    assert HashChainedAuditSink.verify_chain(path.read_text().splitlines())
+    with pytest.raises(ValueError, match="already exists"):
+        HashChainedAuditSink(path, on_existing="error")
+    path.write_text(path.read_text()[:-1])
+    with pytest.raises(ValueError, match="failed chain verification"):
+        HashChainedAuditSink(path)

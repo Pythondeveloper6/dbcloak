@@ -6,8 +6,8 @@ import dataclasses
 import hashlib
 import json
 import re
-from collections.abc import Collection, Iterable, Mapping
-from typing import TYPE_CHECKING, Any
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal
 
 from dbcloak.exceptions import PolicyError, SchemaDriftError
 from dbcloak.recognizers import Recognizer, locale_pack
@@ -265,14 +265,18 @@ class Policy:
         read_only: bool = True,
         allow_star: bool = False,
         require_tenant_column: str | None = None,
-        trusted_tenant_id: str | None = None,
+        trusted_tenant_id: str | int | None = None,
         tenant_param_names: Collection[str] = (),
+        params: Mapping[str, Any] | Sequence[Any] | None = None,
+        tenant_id_type: Literal["str", "int"] = "str",
+        strict_tenant_binding: bool = False,
     ) -> None:
         """Raise SQLGuardError if the statement violates this policy.
 
-        ``require_tenant_column``/``trusted_tenant_id``/``tenant_param_names`` add
-        defense-in-depth tenant-filter AST validation; see ``sql_guard.check_sql``.
-        This does NOT replace database Row-Level Security (RLS) or parameterized queries.
+        ``require_tenant_column``/``trusted_tenant_id``/``tenant_param_names``/``params``/
+        ``tenant_id_type``/``strict_tenant_binding`` add defense-in-depth tenant-filter AST and
+        bound-parameter validation; see ``sql_guard.check_sql``. This does NOT replace database
+        Row-Level Security (RLS) or parameterized queries.
         """
         from dbcloak.sql_guard import check_sql
 
@@ -285,6 +289,9 @@ class Policy:
             require_tenant_column=require_tenant_column,
             trusted_tenant_id=trusted_tenant_id,
             tenant_param_names=tenant_param_names,
+            params=params,
+            tenant_id_type=tenant_id_type,
+            strict_tenant_binding=strict_tenant_binding,
         )
 
     def fields_for(self, source: SourceKey) -> tuple[list[str], dict[str, list[str]]]:

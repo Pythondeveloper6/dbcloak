@@ -25,8 +25,10 @@ def _policy():
     )
 
 
-def _ctx(destination="internal"):
-    return ToolContext(tenant_id="tenant-a", destination=destination, purpose="lookup")
+def _ctx(destination="internal", actor_id="actor-a"):
+    return ToolContext(
+        tenant_id="tenant-a", actor_id=actor_id, destination=destination, purpose="lookup"
+    )
 
 
 def test_t19_display_permission_does_not_authorize_external_tool(masker, fake_llm, fake_tool):
