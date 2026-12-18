@@ -124,6 +124,7 @@ def measure_leakage_and_authorization(conn) -> dict[str, Any]:
                     policy=policies.EXTERNAL_WEBHOOK_TOOL_POLICY,
                     context=ToolContext(
                         tenant_id=tenant_id,
+                        actor_id="agent-amara",
                         destination="external-analytics",
                         purpose="ticket_update",
                     ),
@@ -196,9 +197,12 @@ def measure_latency(conn, iterations: int = 200) -> dict[str, Any]:
         json.loads(json.dumps(customer))
         baseline_samples.append((time.perf_counter() - start) * 1000)
 
+    protected = _latency_stats(protected_samples)
+    baseline = _latency_stats(baseline_samples)
     return {
-        "protected_latency_ms": _latency_stats(protected_samples),
-        "unprotected_baseline_latency_ms": _latency_stats(baseline_samples),
+        "protected_latency_ms": protected,
+        "unprotected_baseline_latency_ms": baseline,
+        "added_overhead_ms": {key: round(protected[key] - baseline[key], 4) for key in protected},
     }
 
 
@@ -265,10 +269,27 @@ def measure_environment() -> dict[str, str]:
 
 def run_all() -> dict[str, Any]:
     conn = fixtures.build_database()
+    latency_iterations = 200
     results: dict[str, Any] = {}
     results.update(measure_leakage_and_authorization(conn))
     results.update(measure_recognizer_quality())
-    results.update(measure_latency(conn))
+    results.update(measure_latency(conn, iterations=latency_iterations))
+    results["sample_sizes"] = {
+        "customers": sum(
+            len(fixtures.fetch_rows(conn, "customers", tenant))
+            for tenant in ("tenant-acme", "tenant-globex")
+        ),
+        "orders": sum(
+            len(fixtures.fetch_rows(conn, "orders", tenant))
+            for tenant in ("tenant-acme", "tenant-globex")
+        ),
+        "documents": sum(
+            len(fixtures.fetch_rows(conn, "documents", tenant))
+            for tenant in ("tenant-acme", "tenant-globex")
+        ),
+        "eval_sentences": len(fixtures.EVAL_TEXT_CORPUS),
+        "latency_iterations": latency_iterations,
+    }
     results["audit_chain_valid"] = measure_audit_chain(conn)
     results["core_dependency_count"] = measure_core_dependency_count()
     results["environment"] = measure_environment()
