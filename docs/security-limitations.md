@@ -51,12 +51,45 @@ going forward; it does not retract anything already transmitted.
 applied *in addition to* — never instead of — database-enforced row-level security and
 parameterized queries. `check_sql` explicitly documents this: it "does NOT replace database
 Row-Level Security (RLS), parameterized queries, or application-level authorization. Always
-enforce tenant isolation at the database/RLS layer too." Likewise, `RedisVault`'s `key_prefix`
-is a naming convention for sharing one Redis instance across tenants, not an access-control
-boundary — the operator must configure Redis ACLs (scoped to the vault's key pattern) and TLS in
-transit themselves; `dbcloak` cannot enforce either from inside the library. None of this
-replaces IAM on the surrounding infrastructure or encryption at rest for the underlying database
-or vault storage.
+enforce tenant isolation at the database/RLS layer too." `check_sql(params=..., tenant_id_type=
+"str" | "int", strict_tenant_binding=True)` can check a bound-parameter tenant predicate against
+its actual runtime value, and tracks tenant qualification across multi-table statements,
+subqueries, and CTEs — but it still only validates SQL text and (optionally) its bound
+parameters; it does not execute the query or see the database's own access-control layer.
+`RetrievalGuard` similarly only filters and masks documents/items that have already been fetched
+into process memory — it does not, and cannot, prevent the underlying retrieval call (a database
+query, a vector-store lookup, a mailbox fetch) from running in the first place; that fetch-time
+boundary belongs to the database/vector-store's own ACL or RLS layer. Likewise, `RedisVault`'s
+`key_prefix` is a naming convention for sharing one Redis instance across tenants, not an
+access-control boundary — the operator must configure Redis ACLs (scoped to the vault's key
+pattern) and TLS in transit themselves; `dbcloak` cannot enforce either from inside the library.
+None of this replaces IAM on the surrounding infrastructure or encryption at rest for the
+underlying database or vault storage.
+
+## Object representations, audit sinks, and tool guards trust their inputs
+
+- **`TokenRecord.__repr__`/`__str__` redaction** keeps raw values out of ordinary logging, string
+  formatting, and traceback output. It cannot stop a debugger or any privileged in-process code
+  from reading the object's actual attributes directly — redacted `repr`/`str` is a
+  printing-time safeguard, not memory isolation.
+- **`HashChainedAuditSink`** detects tampering or truncation relative to its own recorded
+  sequence, and (`on_existing="resume" | "error"`) refuses to silently reset the hash chain on
+  restart. It cannot prevent a full-file rewrite by an adversary who already has write access to
+  the underlying log file, unless the chain is anchored to an external, append-only store it
+  does not itself provide. It is thread-safe within a single process; it does not coordinate a
+  file lock across multiple processes writing the same log.
+- **`guard_tool_args`/`guard_tool_result`** trust the `ToolContext` fields (`tenant_id`,
+  `actor_id`, `session_id`, `destination`, `purpose`) given to them by the calling application —
+  they must come from trusted application code, never be derived from LLM output, since
+  `guard_tool_args` has no way to independently verify them. `guard_tool_result(..., strict=True)`
+  rejects unsupported/ambiguous result shapes outright rather than guessing.
+- **`RedactingFilter`** redacts sensitive dict keys (`password`, `api_key`, `ssn`, `raw_value`,
+  …) recursively through a log record's `extra` attributes, and redacts `stack_info` the same
+  way it redacts an exception message; it fails closed (substituting a placeholder) if filtering
+  itself raises, rather than letting an unredacted record through. Removing a value from a
+  session (`forget()`/`remove_session()`) stops the filter from redacting that value — or
+  recognizing it at all — for *future* records; it cannot retroactively scrub a value out of log
+  lines already written and shipped to an external sink.
 
 ## Not a general prompt-injection firewall
 

@@ -87,7 +87,7 @@ Both return the number of token records deleted.
 
 ## Redacted Representations
 
-`TokenRecord`, the in-memory `_MemorySession`, and the vault classes (`MemoryVault`, `SQLiteVault`) all have `__repr__`/`__str__` overrides that never print raw values, tokens' plaintext payloads, or session key material — only counts and non-sensitive metadata. This means it's safe to let these objects flow into logs, debuggers, or crash reports:
+`TokenRecord`, the in-memory `_MemorySession`, and the vault classes (`MemoryVault`, `SQLiteVault`) all have `__repr__`/`__str__` overrides that never print raw values, tokens' plaintext payloads, or session key material — only counts and non-sensitive metadata. This avoids accidental printing in logs, string formatting, and tracebacks; it does **not** stop a debugger or other privileged in-process code from inspecting these objects' actual attributes directly — redacted `repr`/`str` protects print-time output, not memory:
 
 ```python
 >>> repr(token_record)

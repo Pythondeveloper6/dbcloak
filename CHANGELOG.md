@@ -9,20 +9,20 @@ All notable changes to `dbcloak` are documented in this file.
 - **Fail-closed restoration:** `can_unmask` callback exceptions raise `UnauthorizedUnmaskError`; `Masker(strict=True)` defaults to `leak_guard=True`, `unresolved="raise"`, and `block_urls=True`. A `tag_metadata` hook attaches trusted metadata to tokens.
 - **Tool argument boundary:** `ToolContext`, `ToolArgPolicy`, and `guard_tool_args` bind token restoration to a destination and purpose, separate display unmask permission from external tool-send permission, enforce nested dot/list paths, and reject malformed arguments in strict mode.
 - **Untrusted tool output:** `guard_tool_result` scrubs structured rows, text, and nested envelopes without granting tool results authority to change policy; `cloak_tool` sanitizes errors throughout the tool lifecycle.
-- **Query and retrieval boundaries:** `check_sql(require_tenant_column=..., trusted_tenant_id=...)` fails closed on missing tenant predicates, and `RetrievalGuard` authorizes content before masking through `protect_documents` and `protect_emails`.
+- **Query and retrieval boundaries:** `check_sql(require_tenant_column=..., trusted_tenant_id=..., tenant_id_type=..., params=..., strict_tenant_binding=...)` fails closed on missing, wrong-typed, or forged tenant predicates across multi-table queries, subqueries, and CTEs, and `RetrievalGuard` authorizes content before masking through `protect_documents` and `protect_emails`.
 
 ### Added
 - **Vault lifecycle:** TTL/expiry and `purge(older_than=...)` on `MemoryVault` and `SQLiteVault`, including a safe `last_used_at` migration.
 - **Subject erasure:** `vault.forget_value` across memory and SQL vaults, plus `MaskSession.forget()` for cross-session removal.
-- **Logging and audit:** Zero-dependency `dbcloak.logging_guard` with `RedactingFilter`, `sanitize_exception`, `safe_repr`, `sanitize_telemetry`, and `HashChainedAuditSink`; `AuditEvent` now includes `request_id` and `latency_ms`.
+- **Logging and audit:** Zero-dependency `dbcloak.logging_guard` with `RedactingFilter`, `sanitize_exception`, `safe_repr`, `sanitize_telemetry`, and `HashChainedAuditSink(on_existing="resume" | "error")`; `AuditEvent` now includes `request_id` and `latency_ms`.
 - **Retrieval:** Zero-dependency `dbcloak.retrieval` with `RetrievalContext`, `RetrievedItem`, and `RetrievalGuard`.
 
 ### Testing & Examples
-- **Security regression suite:** End-to-end T01–T48 in `tests/security/` (50 test executions) asserts directly on captured FakeLLM, FakeTool, and log sinks, with paired authorized controls.
+- **Security regression suite:** End-to-end T01–T48 in `tests/security/` (50 test executions), an independently designed suite informed by the published Drawerrr AI Data Leakage Safety Challenge requirements and not an official Drawerrr test suite, asserts directly on captured FakeLLM, FakeTool, and log sinks, with paired authorized controls. A further 7 captured-sink regressions from a pre-release security review (`tests/security/test_review_regressions.py`) bring `tests/security/` to 57 test executions, out of 621 tests total at 94% coverage.
 - **Privacy-Aware Customer Support Agent:** Reproducible, zero-API-cost demo and deterministic evaluation runner in `examples/data_leakage_challenge/`.
 
 ### Documentation
-- Expanded `docs/threat-model.md` and added `docs/data-flow.md`, `docs/security-limitations.md`, and `docs/challenge-evaluation.md`.
+- Expanded `docs/threat-model.md` and added `docs/data-flow.md`, `docs/security-limitations.md`, and `docs/challenge-evaluation.md`; narrowed overly absolute language around `__repr__`/`__str__` redaction, `HashChainedAuditSink`, `RetrievalGuard`, `check_sql`, tool guards, and `RedactingFilter` to describe exactly what each does and does not cover, and clarified that measured leakage/latency numbers in the challenge evaluation are scoped to the evaluated synthetic fixtures and hardware, not a universal guarantee.
 
 ## [0.3.0] - 2026-12-17
 

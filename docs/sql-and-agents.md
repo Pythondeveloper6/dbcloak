@@ -56,7 +56,7 @@ policy.check_sql("DELETE FROM users WHERE id = 1")
 
 ### Binding a Tenant Predicate (`require_tenant_column`)
 
-Pass `require_tenant_column`, `trusted_tenant_id`, and (optionally) `tenant_param_names` to additionally require that every `SELECT` branch of the statement has a top-level `WHERE ... AND` conjunct that pins the tenant column — either to a literal matching `trusted_tenant_id`, or to a trusted bind parameter:
+Pass `require_tenant_column`, `trusted_tenant_id`, and (optionally) `tenant_param_names` to additionally require that every `SELECT` branch of the statement — including subqueries and CTEs, across multi-table joins — has a top-level `WHERE ... AND` conjunct that pins the tenant column — either to a literal matching `trusted_tenant_id`, or to a trusted bind parameter:
 
 ```python
 # Literal tenant id: every SELECT must have `WHERE ... tenant_id = 'acme' AND ...`
@@ -85,12 +85,49 @@ policy.check_sql(
 )
 ```
 
+### Binding the Tenant Value's Type and Runtime Value (`tenant_id_type`, `params`, `strict_tenant_binding`)
+
+By default, `trusted_tenant_id` is matched as an exactly-typed string literal. Pass
+`tenant_id_type="int"` when the tenant column is an integer, so `check_sql` requires an
+integer literal (or integer-typed bound value) rather than a string:
+
+```python
+policy.check_sql(
+    "SELECT id FROM orders WHERE tenant_id = 42",
+    require_tenant_column="tenant_id",
+    trusted_tenant_id=42,
+    tenant_id_type="int",
+)
+```
+
+When the query uses a bind placeholder for the tenant column, pass the actual runtime
+`params` (a mapping for named parameters, a sequence for positional ones) so `check_sql`
+resolves the placeholder to its real bound value and checks *that* — not just that a
+placeholder is present:
+
+```python
+policy.check_sql(
+    "SELECT id FROM orders WHERE tenant_id = %(tenant)s",
+    dialect="postgres",
+    require_tenant_column="tenant_id",
+    trusted_tenant_id="acme",
+    tenant_param_names={"tenant"},
+    params={"tenant": "acme"},   # Raises SQLGuardError if this were "other-tenant"
+)
+```
+
+Set `strict_tenant_binding=True` to additionally require `params` whenever the tenant
+predicate is a placeholder — without it, a placeholder-shaped tenant predicate is accepted on
+shape alone (named-parameter membership in `tenant_param_names`) if `params` isn't supplied,
+which is weaker than checking the bound value.
+
 !!! warning "AST checks complement — they do not replace — DB RLS and parameterized queries"
-    `check_sql` (including `require_tenant_column`) is defense-in-depth AST validation only. It
-    catches queries an LLM *writes* with a missing or forged tenant filter, but it is not a
-    substitute for Row-Level Security at the database layer or for parameterized queries at the
-    application layer. Always enforce tenant isolation at the database/RLS layer too, and always
-    bind tenant values as real parameters rather than string-interpolating them into SQL.
+    `check_sql` (including `require_tenant_column`, `params`, and `strict_tenant_binding`) is
+    defense-in-depth AST and bound-parameter validation only. It catches queries an LLM *writes*
+    with a missing or forged tenant filter, but it is not a substitute for Row-Level Security at
+    the database layer or for parameterized query execution at the application layer. Always
+    enforce tenant isolation at the database/RLS layer too, and always bind tenant values as
+    real parameters rather than string-interpolating them into SQL.
 
 ---
 
@@ -121,6 +158,9 @@ What `@s.cloak_tool` does automatically:
 
 `allow={...}` only says *which namespaces* a tool argument may unmask. When you also need to restrict *where a value is allowed to be sent* — a different concern from whether it may be displayed to the current user — use `ToolContext` and `ToolArgPolicy` with `guard_tool_args` / `guard_tool_result`, or pass them straight to `cloak_tool(..., arg_policy=..., context=...)`:
 
+!!! warning "`ToolContext` must come from trusted application code"
+    `guard_tool_args` trusts `ToolContext`'s fields (`tenant_id`, `actor_id`, `destination`, `purpose`, `session_id`) as given — it has no way to verify them independently. Build `ToolContext` from your own application/session state, never from LLM output or untrusted tool arguments; an attacker who could set `destination`/`purpose` themselves would bypass the policy entirely.
+
 ```python
 from dbcloak.tools import ToolArgPolicy, ToolContext, guard_tool_args, guard_tool_result
 
@@ -137,18 +177,23 @@ policy = ToolArgPolicy(
     allowed_destinations={"internal-crm-tool"},
     allowed_purposes={"support-ticket", "billing-lookup"},
     strict=True,   # unknown argument paths raise PolicyError
-    can_send=lambda ctx, namespace, path: ctx.purpose != "billing-lookup" or namespace != "email",
+    # can_send may take (ctx, namespace, path) or the metadata-aware 4-arg
+    # (ctx, namespace, path, metadata) form — guard_tool_args detects which by signature.
+    can_send=lambda ctx, namespace, path, metadata: ctx.purpose != "billing-lookup" or namespace != "email",
     max_depth=16,
+    require_session_id=True,   # also require context.session_id == session.session_id
 )
 
 clean_args = guard_tool_args(s, raw_tool_args, policy=policy, context=context)
 ...
-safe_result = guard_tool_result(s, db_rows, source="orders", format="json")
+safe_result = guard_tool_result(s, db_rows, source="orders", format="json", strict=True)
 ```
 
-- A value may be **displayed** to a user (ordinary `s.unmask(...)` at render time, gated by `can_unmask`) without ever being eligible to **flow into a tool call** — `ToolArgPolicy`/`guard_tool_args` is the latter, separate gate, checked against `context.destination` / `context.purpose` and the optional `can_send(context, namespace, path)` callback.
-- `guard_tool_result` masks untrusted tool output before it reaches the model — either structured rows via `source=...`, or free text via `recognizers=`/`scrub_patterns=`/`text_fields=`.
+- A value may be **displayed** to a user (ordinary `s.unmask(...)` at render time, gated by `can_unmask`) without ever being eligible to **flow into a tool call** — `ToolArgPolicy`/`guard_tool_args` is the latter, separate gate, checked against `context.destination` / `context.purpose` and the optional `can_send` callback. `ToolArgPolicy(require_session_id=True)` additionally requires `context.session_id` to match the session's own `session_id`.
+- In `strict` mode (the default), `guard_tool_args` also blocks a *known, already-tokenized raw value* from appearing directly in an argument string or scalar — even with no token present — so a caller can't bypass detokenization controls by passing the raw value itself.
+- `guard_tool_result` masks untrusted tool output before it reaches the model — either structured rows via `source=...`, or free text via `recognizers=`/`scrub_patterns=`/`text_fields=`. Pass `strict=True` to reject unsupported/ambiguous result shapes (e.g. non-string dict keys, bytes) outright instead of falling back to a `"[REDACTED]"` placeholder.
 - Wire both into `cloak_tool`: `s.cloak_tool(arg_policy=policy, context=context, ...)` runs `guard_tool_args` on entry and `guard_tool_result` on exit automatically.
+- `context` fields (`tenant_id`, `actor_id`, `session_id`, `destination`, `purpose`) must come from your own trusted application/session state — never from LLM output or other untrusted input.
 
 ### Full-Lifecycle Error Sanitization
 
@@ -172,7 +217,7 @@ with masker.session() as s:
 
 ## 3. Retrieval Guard (RAG / Mailboxes)
 
-`dbcloak.retrieval.RetrievalGuard` authorizes retrieved documents, RAG chunks, or emails **before** any masking happens, so unauthorized content never reaches `MaskSession.mask_text` (or the model):
+`dbcloak.retrieval.RetrievalGuard` authorizes retrieved documents, RAG chunks, or emails **before** any masking happens, so unauthorized content never reaches `MaskSession.mask_text` (or the model). It operates on items already fetched into process memory — it filters and masks what a retriever already returned, it is not a substitute for enforcing document/vector-store ACLs or RLS at the source so unauthorized items are never fetched in the first place:
 
 ```python
 from dbcloak.retrieval import RetrievalContext, RetrievalGuard, RetrievedItem

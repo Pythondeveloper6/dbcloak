@@ -266,7 +266,7 @@ uv run python examples/07_v02_production_features.py
 
 ## Reproducible Security Evaluation & Demo
 
-The [Privacy-Aware Customer Support Agent demo](examples/data_leakage_challenge/demo.py) and [deterministic evaluation runner](examples/data_leakage_challenge/evaluate.py) use local fakes and require no API key. Run them with `uv run python examples/data_leakage_challenge/demo.py` and `uv run python examples/data_leakage_challenge/evaluate.py`. The [T01–T48 security suite](tests/security/) exercises model input, restoration, tool, retrieval, and logging boundaries with captured fake sinks and authorized controls: `uv run pytest -q tests/security/`.
+The [Privacy-Aware Customer Support Agent demo](examples/data_leakage_challenge/demo.py) and [deterministic evaluation runner](examples/data_leakage_challenge/evaluate.py) use local fakes and require no API key. Run them with `uv run python examples/data_leakage_challenge/demo.py` and `uv run python examples/data_leakage_challenge/evaluate.py`. The [T01–T48 security suite](tests/security/) — independently designed, informed by the published [Drawerrr AI Data Leakage Safety Challenge](https://www.drawerrr.com/challenge/ai-privacy-and-data-governance/data-leakage-and-privacy-protection) requirements, and not an official Drawerrr test suite — exercises model input, restoration, tool, retrieval, and logging boundaries with captured fake sinks and authorized controls: `uv run pytest -q tests/security/`. See the full [challenge evaluation report](docs/challenge-evaluation.md) for measured numbers and their scope.
 
 ## Implemented & Tested vs. Planned
 
