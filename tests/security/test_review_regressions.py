@@ -363,3 +363,88 @@ def test_tool_result_max_rows_and_strict_mode_enforcement(masker, fake_llm):
 
     with pytest.raises(PolicyError):
         guard_tool_result(scope, rows[:2], source="users", scrub_patterns=(SECRET,), format="batch")
+
+
+def test_sql_tenant_cast_rejected_before_sqlite_execution(fake_llm):
+    """SQL guard follow-up (P0-A): CAST on tenant predicate fails closed before SQLite runs."""
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        "CREATE TABLE users (tenant_id TEXT, email TEXT);"
+        "INSERT INTO users VALUES ('001', 'SAFE_A'), ('1', 'CANARY_TENANT_1_LEAK');"
+    )
+    policy = Policy({"users": {"tenant_id": t.keep(), "email": t.keep()}})
+
+    for cast_sql, cast_params in (
+        ("SELECT email FROM users WHERE tenant_id = CAST(? AS INTEGER)", ("001",)),
+        ("SELECT email FROM users WHERE tenant_id = CAST('001' AS INTEGER)", None),
+    ):
+        with pytest.raises(SQLGuardError):
+            policy.check_sql(
+                cast_sql,
+                dialect="sqlite",
+                require_tenant_column="tenant_id",
+                trusted_tenant_id="001",
+                tenant_id_type="str",
+                params=cast_params,
+                strict_tenant_binding=True,
+            )
+    assert fake_llm.recorded_payloads == []
+
+    direct_sql = "SELECT email FROM users WHERE tenant_id = ?"
+    policy.check_sql(
+        direct_sql,
+        dialect="sqlite",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="001",
+        tenant_id_type="str",
+        params=("001",),
+        strict_tenant_binding=True,
+    )
+    rows = conn.execute(direct_sql, ("001",)).fetchall()
+    fake_llm(rows)
+    assert rows == [("SAFE_A",)]
+    assert "CANARY_TENANT_1_LEAK" not in repr(fake_llm.recorded_payloads)
+
+
+def test_sql_bracket_alias_and_dialect_styles_fail_closed(fake_llm):
+    """SQL guard follow-up (P0-B): bracket aliases keep bind indices; MySQL @var fails closed."""
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        "CREATE TABLE users (id INT, tenant_id TEXT, email TEXT);"
+        "INSERT INTO users VALUES (1, 'tenant-a', 'SAFE_A'), (1, 'tenant-b', 'CANARY_BRACKET_B');"
+    )
+    policy = Policy({"users": {"id": t.keep(), "tenant_id": t.keep(), "email": t.keep()}})
+    bracket_sql = "SELECT email AS [?] FROM users WHERE tenant_id = ? AND id = ?"
+
+    with pytest.raises(SQLGuardError):
+        policy.check_sql(
+            bracket_sql,
+            dialect="sqlite",
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+            params=("tenant-b", "tenant-a"),
+            strict_tenant_binding=True,
+        )
+    with pytest.raises(SQLGuardError):
+        policy.check_sql(
+            "SELECT email FROM users WHERE tenant_id = @tid",
+            dialect="mysql",
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+            params={"tid": "tenant-a"},
+            strict_tenant_binding=True,
+        )
+    assert fake_llm.recorded_payloads == []
+
+    policy.check_sql(
+        bracket_sql,
+        dialect="sqlite",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params=("tenant-a", 1),
+        strict_tenant_binding=True,
+    )
+    rows = conn.execute(bracket_sql, ("tenant-a", 1)).fetchall()
+    fake_llm(rows)
+    assert rows == [("SAFE_A",)]
+    assert "CANARY_BRACKET_B" not in repr(fake_llm.recorded_payloads)

@@ -630,14 +630,25 @@ def test_placeholder_like_colon_string_literal_is_not_misread_as_placeholder() -
     )
 
 
-def test_postgres_cast_does_not_shift_dollar_placeholder() -> None:
+def test_postgres_cast_on_tenant_predicate_rejected_and_non_tenant_cast_allowed() -> None:
+    with pytest.raises(SQLGuardError):
+        check_sql(
+            _policy(),
+            "SELECT id FROM users WHERE tenant_id = $1::text",
+            dialect="postgres",
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+            params=["tenant-a"],
+            strict_tenant_binding=True,
+        )
+    # A ::text cast on a non-tenant expression must not be misread as a :text bind placeholder.
     check_sql(
         _policy(),
-        "SELECT id FROM users WHERE tenant_id = $1::text",
+        "SELECT id FROM users WHERE status = $2::text AND tenant_id = $1",
         dialect="postgres",
         require_tenant_column="tenant_id",
         trusted_tenant_id="tenant-a",
-        params=["tenant-a"],
+        params=["tenant-a", "active"],
         strict_tenant_binding=True,
     )
 
@@ -1010,10 +1021,28 @@ def test_sql_scanner_dialect_comments_quotes_and_paramstyles():
         params={"tid": "tenant-a"},
         strict_tenant_binding=True,
     )
-    # MySQL @@sysvar does not collide with @name placeholder
+    # MySQL @@sysvar works with a real MySQL driver placeholder; bare @tid is a session variable
     policy.check_sql(
-        "SELECT email FROM users WHERE note = @@version AND tenant_id = @tid",
+        "SELECT email FROM users WHERE note = @@version AND tenant_id = %(tid)s",
         dialect="mysql",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params={"tid": "tenant-a"},
+        strict_tenant_binding=True,
+    )
+    with pytest.raises(SQLGuardError):
+        policy.check_sql(
+            "SELECT email FROM users WHERE tenant_id = @tid",
+            dialect="mysql",
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+            params={"tid": "tenant-a"},
+            strict_tenant_binding=True,
+        )
+    # T-SQL supports @@sysvar, @name bind parameters, and bracket-quoted identifiers with ]] escape
+    policy.check_sql(
+        "SELECT [email] AS [a]]?b] FROM [users] WHERE [note] = @@version AND [tenant_id] = @tid",
+        dialect="tsql",
         require_tenant_column="tenant_id",
         trusted_tenant_id="tenant-a",
         params={"tid": "tenant-a"},
@@ -1046,3 +1075,123 @@ def test_sql_scanner_dialect_comments_quotes_and_paramstyles():
         params={"tid": "tenant-a"},
         strict_tenant_binding=True,
     )
+
+
+def test_sqlite_cast_on_tenant_predicate_rejected_before_execution() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        "CREATE TABLE users (tenant_id TEXT, email TEXT);"
+        "INSERT INTO users VALUES ('001', 'SAFE_A'), ('1', 'CANARY_B');"
+    )
+    policy = Policy({"users": {"tenant_id": t.keep(), "email": t.keep()}})
+
+    for bad_sql, bad_params in (
+        ("SELECT email FROM users WHERE tenant_id = CAST(? AS INTEGER)", ("001",)),
+        ("SELECT email FROM users WHERE tenant_id = CAST('001' AS INTEGER)", None),
+        ("SELECT email FROM users WHERE CAST(tenant_id AS INTEGER) = ?", ("001",)),
+    ):
+        with pytest.raises(SQLGuardError):
+            policy.check_sql(
+                bad_sql,
+                dialect="sqlite",
+                require_tenant_column="tenant_id",
+                trusted_tenant_id="001",
+                tenant_id_type="str",
+                params=bad_params,
+                strict_tenant_binding=True,
+            )
+
+    safe_sql = "SELECT email FROM users WHERE tenant_id = ?"
+    policy.check_sql(
+        safe_sql,
+        dialect="sqlite",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="001",
+        tenant_id_type="str",
+        params=("001",),
+        strict_tenant_binding=True,
+    )
+    rows = conn.execute(safe_sql, ("001",)).fetchall()
+    assert rows == [("SAFE_A",)]
+    assert "CANARY_B" not in repr(rows)
+
+
+def test_sqlite_bracket_quoted_identifier_and_dialect_style_enforcement() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        "CREATE TABLE users (id INT, tenant_id TEXT, email TEXT);"
+        "INSERT INTO users VALUES (1, 'tenant-a', 'SAFE_A'), (1, 'tenant-b', 'CANARY_B');"
+    )
+    policy = Policy(
+        {"users": {"id": t.keep(), "tenant_id": t.keep(), "email": t.keep(), "status": t.keep()}}
+    )
+    bracket_sql = "SELECT email AS [?] FROM users WHERE tenant_id = ? AND id = ?"
+
+    # Cross-tenant parameter in position 0 must be rejected even with [?] earlier in SELECT.
+    with pytest.raises(SQLGuardError):
+        policy.check_sql(
+            bracket_sql,
+            dialect="sqlite",
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+            params=("tenant-b", "tenant-a"),
+            strict_tenant_binding=True,
+        )
+
+    # Ambiguous bracket syntax with dialect=None fails closed under strict tenant binding.
+    with pytest.raises(SQLGuardError):
+        policy.check_sql(
+            "SELECT [?] FROM users WHERE tenant_id = ?",
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+            params=("tenant-b", "tenant-a"),
+            strict_tenant_binding=True,
+        )
+
+    # Unterminated bracket-quoted identifier fails closed.
+    with pytest.raises(SQLGuardError):
+        policy.check_sql(
+            "SELECT email AS [unterminated FROM users WHERE tenant_id = ?",
+            dialect="sqlite",
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+            params=("tenant-a",),
+            strict_tenant_binding=True,
+        )
+
+    # Valid SQLite bracket-quoted alias with matching tenant binding succeeds and isolates rows.
+    policy.check_sql(
+        bracket_sql,
+        dialect="sqlite",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params=("tenant-a", 1),
+        strict_tenant_binding=True,
+    )
+    rows = conn.execute(bracket_sql, ("tenant-a", 1)).fetchall()
+    assert rows == [("SAFE_A",)]
+    assert "CANARY_B" not in repr(rows)
+
+    # Postgres array brackets are NOT treated as quoted identifiers; unsupported styles fail closed.
+    policy.check_sql(
+        "SELECT email FROM users WHERE status = ANY(ARRAY[$2]) AND tenant_id = $1",
+        dialect="postgres",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params=("tenant-a", "active"),
+        strict_tenant_binding=True,
+    )
+    for bad_dialect, bad_sql, bad_params in (
+        ("postgres", "SELECT email FROM users WHERE tenant_id = ?", ("tenant-a",)),
+        ("sqlite", "SELECT email FROM users WHERE tenant_id = %s", ("tenant-a",)),
+        ("mysql", "SELECT email FROM users WHERE tenant_id = $1", ("tenant-a",)),
+    ):
+        with pytest.raises(SQLGuardError):
+            policy.check_sql(
+                bad_sql,
+                dialect=bad_dialect,
+                require_tenant_column="tenant_id",
+                trusted_tenant_id="tenant-a",
+                params=bad_params,
+                strict_tenant_binding=True,
+            )

@@ -28,34 +28,48 @@ _PYFORMAT_NAMED = re.compile(r"%\(([A-Za-z_][A-Za-z0-9_]*)\)s")
 _BACKSLASH_ESCAPE_DIALECTS = frozenset({"mysql", "mariadb", "bigquery", "spark", "hive"})
 _NESTED_COMMENT_DIALECTS = frozenset({"postgres", "postgresql", "duckdb", "snowflake"})
 _HASH_COMMENT_DIALECTS = frozenset({"mysql", "mariadb"})
+_BRACKET_IDENT_DIALECTS = frozenset({"sqlite", "tsql", "mssql"})
+_BRACKET_ESCAPE_DIALECTS = frozenset({"tsql", "mssql"})
+_AT_SESSION_VAR_DIALECTS = frozenset({"mysql", "mariadb"})
+_DIALECT_ALLOWED_STYLES: dict[str, frozenset[str]] = {
+    "sqlite": frozenset({"qmark", "qmark_num", "colon_named", "at_named", "dollar_named"}),
+    "postgres": frozenset({"dollar_num", "pyformat_pos", "pyformat_named", "colon_named"}),
+    "postgresql": frozenset({"dollar_num", "pyformat_pos", "pyformat_named", "colon_named"}),
+    "mysql": frozenset({"pyformat_pos", "pyformat_named", "colon_named", "qmark"}),
+    "mariadb": frozenset({"pyformat_pos", "pyformat_named", "colon_named", "qmark"}),
+    "tsql": frozenset({"qmark", "at_named", "colon_named", "pyformat_pos", "pyformat_named"}),
+    "mssql": frozenset({"qmark", "at_named", "colon_named", "pyformat_pos", "pyformat_named"}),
+}
 
 
 def _normalize_placeholders(
     sql: str, *, dialect: str | None = None
-) -> tuple[str, dict[str, dict[str, Any]], set[str]]:
+) -> tuple[str, dict[str, dict[str, Any]], set[str], bool]:
     """Rewrite every bind-parameter placeholder to a unique named placeholder sqlglot can parse.
 
-    A linear-time character scan skips over quoted string/identifier literals, dollar-quoted
-    strings, line/block comments (failing closed on an unterminated block comment), Postgres
-    ``::`` casts and MySQL ``@@`` system variables, so placeholder-shaped text inside any of
-    those is left untouched.
+    A linear-time character scan skips over quoted string/identifier literals (including
+    bracket-quoted identifiers for SQLite/T-SQL), dollar-quoted strings, line/block comments
+    (failing closed on an unterminated block comment or bracket identifier), Postgres ``::``
+    casts, and ``@@`` system variables (plus MySQL/MariaDB ``@var`` session variables), so
+    placeholder-shaped text inside any of those is left untouched.
 
-    Returns the rewritten SQL, a map of synthetic name -> original placeholder spec
-    (``{"kind": "named", "name": ...}``, ``{"kind": "positional", "pos": ...}`` or
-    ``{"kind": "numbered", "num": ...}``), and the set of distinct placeholder styles observed
-    (``"pyformat_named"``, ``"pyformat_pos"``, ``"dollar_num"``, ``"qmark_num"``,
-    ``"colon_named"``, ``"at_named"``, ``"dollar_named"``, ``"qmark"``).
+    Returns ``(rewritten_sql, placeholder_specs, observed_styles, has_ambiguous_brackets)``.
     """
     specs: dict[str, dict[str, Any]] = {}
     styles: set[str] = set()
+    has_ambiguous_brackets = False
     counter = 0
     positional = 0
     out: list[str] = []
     i = 0
     n = len(sql)
-    backslash_escapes = dialect in _BACKSLASH_ESCAPE_DIALECTS
-    nested_comments = dialect in _NESTED_COMMENT_DIALECTS
-    hash_comments = dialect in _HASH_COMMENT_DIALECTS
+    dialect_key = dialect.casefold() if dialect else None
+    backslash_escapes = dialect_key in _BACKSLASH_ESCAPE_DIALECTS
+    nested_comments = dialect_key in _NESTED_COMMENT_DIALECTS
+    hash_comments = dialect_key in _HASH_COMMENT_DIALECTS
+    bracket_idents = dialect_key in _BRACKET_IDENT_DIALECTS
+    bracket_escapes = dialect_key in _BRACKET_ESCAPE_DIALECTS
+    at_session_vars = dialect_key in _AT_SESSION_VAR_DIALECTS
 
     def emit(style: str, spec: dict[str, Any]) -> str:
         nonlocal counter
@@ -117,6 +131,28 @@ def _normalize_placeholders(
                 j = n
             out.append(sql[i:j])
             i = j
+            continue
+
+        if c == "[":
+            if bracket_idents:
+                j = i + 1
+                while j < n:
+                    if sql[j] == "]":
+                        if bracket_escapes and j + 1 < n and sql[j + 1] == "]":
+                            j += 2
+                            continue
+                        j += 1
+                        break
+                    j += 1
+                else:
+                    raise SQLGuardError("Unterminated bracket-quoted identifier")
+                out.append(sql[i:j])
+                i = j
+                continue
+            if dialect_key is None:
+                has_ambiguous_brackets = True
+            out.append(c)
+            i += 1
             continue
 
         if sql[i : i + 2] == "--":
@@ -223,7 +259,10 @@ def _normalize_placeholders(
         if c == "@":
             name_match = _AT_NAME.match(sql, i)
             if name_match:
-                out.append(emit("at_named", {"kind": "named", "name": name_match[1]}))
+                if at_session_vars:
+                    out.append(name_match[0])
+                else:
+                    out.append(emit("at_named", {"kind": "named", "name": name_match[1]}))
                 i = name_match.end()
                 continue
             out.append(c)
@@ -252,7 +291,7 @@ def _normalize_placeholders(
         out.append(c)
         i += 1
 
-    return "".join(out), specs, styles
+    return "".join(out), specs, styles, has_ambiguous_brackets
 
 
 def check_sql(
@@ -308,9 +347,12 @@ def check_sql(
             return is_query(node.this) and is_query(node.expression)
         return isinstance(node, exp.Select)
 
-    normalized_sql, placeholder_specs, observed_styles = _normalize_placeholders(
-        sql, dialect=dialect
-    )
+    (
+        normalized_sql,
+        placeholder_specs,
+        observed_styles,
+        has_ambiguous_brackets,
+    ) = _normalize_placeholders(sql, dialect=dialect)
 
     try:
         statements = sqlglot.parse(normalized_sql, read=dialect)
@@ -455,8 +497,18 @@ def check_sql(
                 raise SQLGuardError(
                     "trusted_tenant_id must be a non-bool int when tenant_id_type='int'"
                 )
-        if (strict_tenant_binding or params is not None) and len(observed_styles) > 1:
-            raise SQLGuardError("Ambiguous or mixed SQL parameter styles")
+        if strict_tenant_binding or params is not None:
+            if has_ambiguous_brackets:
+                raise SQLGuardError(
+                    "Bracket syntax requires an explicit SQL dialect for strict tenant binding"
+                )
+            if len(observed_styles) > 1:
+                raise SQLGuardError("Ambiguous or mixed SQL parameter styles")
+            dialect_key = dialect.casefold() if dialect else None
+            if dialect_key in _DIALECT_ALLOWED_STYLES:
+                allowed_styles = _DIALECT_ALLOWED_STYLES[dialect_key]
+                if not observed_styles.issubset(allowed_styles):
+                    raise SQLGuardError(f"Unsupported SQL parameter style for dialect {dialect!r}")
         trusted = trusted_tenant_id
         parts = require_tenant_column.split(".")
         target_column = parts[-1].casefold()
@@ -522,8 +574,6 @@ def check_sql(
             if effective_table is not None and column.table.casefold() != effective_table:
                 return None
             value_node = sides[1] if sides[0] is column else sides[0]
-            if isinstance(value_node, exp.Cast):
-                value_node = value_node.this
             if isinstance(value_node, exp.Literal):
                 return "match" if literal_matches(value_node) else "mismatch"
             if isinstance(value_node, exp.Placeholder):
