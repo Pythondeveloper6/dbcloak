@@ -15,6 +15,7 @@ from dbcloak.sql_guard import check_sql
 
 RULES = {"id": t.keep(), "name": t.keep(), "status": t.keep(), "tenant_id": t.keep()}
 ORDER_RULES = {"id": t.keep(), "tenant_id": t.keep(), "user_id": t.keep()}
+EMAIL_RULES = {**RULES, "email": t.keep()}
 
 
 def _policy() -> Policy:
@@ -23,6 +24,10 @@ def _policy() -> Policy:
 
 def _multi_table_policy() -> Policy:
     return Policy({"users": RULES, "orders": ORDER_RULES})
+
+
+def _email_policy() -> Policy:
+    return Policy({"users": EMAIL_RULES})
 
 
 # -- SQL tenant predicate binding (DB-18) -----------------------------------------------------
@@ -522,6 +527,241 @@ def test_sqlite_execution_blocks_mismatched_bound_params_before_execution(tmp_pa
         conn.close()
 
 
+# -- P0: comment-aware placeholder scanning -------------------------------------------------------
+
+
+def _seeded_sqlite_email_db(tmp_path):
+    path = tmp_path / "rls_email.db"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, tenant_id TEXT, email TEXT)")
+    conn.executemany(
+        "INSERT INTO users (id, tenant_id, email) VALUES (?, ?, ?)",
+        [
+            (1, "tenant-a", "alice@tenant-a.example"),
+            (2, "tenant-b", "CANARY-tenant-b@example.com"),
+        ],
+    )
+    conn.commit()
+    return conn
+
+
+def test_p0_comment_shift_attack_fails_closed_before_touching_sqlite(tmp_path) -> None:
+    conn = _seeded_sqlite_email_db(tmp_path)
+    try:
+        sql = "SELECT email FROM users WHERE /* ? */ tenant_id = ? AND id = ?"
+        params = ("tenant-b", "tenant-a")
+        with pytest.raises(SQLGuardError):
+            check_sql(
+                _email_policy(),
+                sql,
+                require_tenant_column="tenant_id",
+                trusted_tenant_id="tenant-a",
+                params=params,
+                strict_tenant_binding=True,
+            )
+        # The guard must fail before any row -- including tenant-b's canary -- is ever fetched.
+    finally:
+        conn.close()
+
+
+def test_p0_comment_aware_query_with_matching_binding_executes_safely(tmp_path) -> None:
+    conn = _seeded_sqlite_email_db(tmp_path)
+    try:
+        sql = "SELECT email FROM users WHERE /* ? */ tenant_id = ? AND id = ?"
+        params = ("tenant-a", 1)
+        check_sql(
+            _email_policy(),
+            sql,
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+            params=params,
+            strict_tenant_binding=True,
+        )
+        rows = conn.execute(sql, params).fetchall()
+        emails = {row[0] for row in rows}
+        assert emails == {"alice@tenant-a.example"}
+        assert all("tenant-b" not in email and "CANARY" not in email for email in emails)
+    finally:
+        conn.close()
+
+
+def test_line_comment_does_not_shift_placeholder_binding() -> None:
+    check_sql(
+        _policy(),
+        "SELECT id FROM users WHERE tenant_id = ? -- ?\nAND id = ?",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params=["tenant-a", 1],
+        strict_tenant_binding=True,
+    )
+
+
+def test_nested_block_comment_skipped_under_postgres_dialect() -> None:
+    check_sql(
+        _policy(),
+        "SELECT id FROM users WHERE /* ? /* ? */ */ tenant_id = $1",
+        dialect="postgres",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params=["tenant-a"],
+        strict_tenant_binding=True,
+    )
+
+
+def test_placeholder_like_string_literal_is_not_misread_as_placeholder() -> None:
+    check_sql(
+        _policy(),
+        "SELECT id FROM users WHERE status = '?' AND tenant_id = ?",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params=["tenant-a"],
+        strict_tenant_binding=True,
+    )
+
+
+def test_placeholder_like_colon_string_literal_is_not_misread_as_placeholder() -> None:
+    check_sql(
+        _policy(),
+        "SELECT id FROM users WHERE status = ':tid' AND tenant_id = :tid",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params={"tid": "tenant-a"},
+        strict_tenant_binding=True,
+    )
+
+
+def test_postgres_cast_does_not_shift_dollar_placeholder() -> None:
+    check_sql(
+        _policy(),
+        "SELECT id FROM users WHERE tenant_id = $1::text",
+        dialect="postgres",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params=["tenant-a"],
+        strict_tenant_binding=True,
+    )
+
+
+def test_dollar_quoted_string_does_not_shift_placeholder_binding() -> None:
+    check_sql(
+        _policy(),
+        "SELECT id FROM users WHERE status = $$?$$ AND tenant_id = $1",
+        dialect="postgres",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params=["tenant-a"],
+        strict_tenant_binding=True,
+    )
+
+
+def test_repeated_named_parameter_across_join_passes() -> None:
+    check_sql(
+        _multi_table_policy(),
+        "SELECT u.id FROM users u JOIN orders o ON u.id = o.user_id "
+        "WHERE u.tenant_id = :tid AND o.tenant_id = :tid",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params={"tid": "tenant-a"},
+        strict_tenant_binding=True,
+    )
+
+
+def test_qmark_numbered_placeholder_style_matches_passes() -> None:
+    check_sql(
+        _policy(),
+        "SELECT id FROM users WHERE tenant_id = ?1",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params=["tenant-a"],
+        strict_tenant_binding=True,
+    )
+
+
+def test_dollar_zero_placeholder_rejected() -> None:
+    with pytest.raises(SQLGuardError):
+        check_sql(
+            _policy(),
+            "SELECT id FROM users WHERE tenant_id = $0",
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+        )
+
+
+def test_qmark_zero_placeholder_rejected() -> None:
+    with pytest.raises(SQLGuardError):
+        check_sql(
+            _policy(),
+            "SELECT id FROM users WHERE tenant_id = ?0",
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+        )
+
+
+def test_unterminated_block_comment_rejected() -> None:
+    with pytest.raises(SQLGuardError, match="Unterminated SQL comment"):
+        check_sql(
+            _policy(),
+            "SELECT id FROM users WHERE tenant_id = 'tenant-a' /* unterminated",
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+        )
+
+
+def test_positional_param_out_of_range_fails_closed() -> None:
+    with pytest.raises(SQLGuardError):
+        check_sql(
+            _policy(),
+            "SELECT id FROM users WHERE tenant_id = ?",
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+            params=[],
+            strict_tenant_binding=True,
+        )
+
+
+def test_numbered_param_out_of_range_fails_closed() -> None:
+    with pytest.raises(SQLGuardError):
+        check_sql(
+            _policy(),
+            "SELECT id FROM users WHERE tenant_id = $1",
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+            params=[],
+            strict_tenant_binding=True,
+        )
+
+
+def test_named_param_missing_fails_closed() -> None:
+    with pytest.raises(SQLGuardError):
+        check_sql(
+            _policy(),
+            "SELECT id FROM users WHERE tenant_id = :tid",
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+            params={},
+            strict_tenant_binding=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM users WHERE tenant_id = ? AND status = :tid",
+        "SELECT id FROM users WHERE tenant_id = ? AND status = %s",
+        "SELECT id FROM users WHERE tenant_id = ? AND status = ?1",
+    ],
+)
+def test_mixed_parameter_styles_fail_closed_under_strict_binding(sql) -> None:
+    with pytest.raises(SQLGuardError, match="Ambiguous or mixed"):
+        check_sql(
+            _policy(),
+            sql,
+            require_tenant_column="tenant_id",
+            trusted_tenant_id="tenant-a",
+            strict_tenant_binding=True,
+        )
+
+
 # -- R03: strict retrieval metadata contract ------------------------------------------------------
 
 
@@ -746,3 +986,63 @@ def test_require_owner_match_without_strict_also_enforces_owner_acl() -> None:
     out = guard.protect_documents(session, ctx, [other_owner])
 
     assert out == []
+
+
+def test_sql_scanner_dialect_comments_quotes_and_paramstyles():
+    policy = Policy(
+        {
+            "users": {
+                "id": t.keep(),
+                "tenant_id": t.keep(),
+                "note": t.keep(),
+                "email": t.token("email"),
+            }
+        }
+    )
+    # MySQL hash comment, escaped single quote, backtick identifier, @@sysvar, %% literal, %(name)s
+    policy.check_sql(
+        "SELECT `email` FROM `users` "
+        r"WHERE `note` = 'it\'s ?' AND `note` <> '%%' AND `tenant_id` = %(tid)s # ? comment"
+        "\n",
+        dialect="mysql",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params={"tid": "tenant-a"},
+        strict_tenant_binding=True,
+    )
+    # MySQL @@sysvar does not collide with @name placeholder
+    policy.check_sql(
+        "SELECT email FROM users WHERE note = @@version AND tenant_id = @tid",
+        dialect="mysql",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params={"tid": "tenant-a"},
+        strict_tenant_binding=True,
+    )
+    # Double-quoted identifier with escaped "" and tagged dollar-quoted string $tag$...$tag$
+    policy.check_sql(
+        'SELECT "email" FROM "users" WHERE "note" = $tag$ignore ? and $1$tag$ AND "tenant_id" = $1',
+        dialect="postgres",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params=("tenant-a",),
+        strict_tenant_binding=True,
+    )
+    # Pyformat positional %s with literal %%
+    policy.check_sql(
+        "SELECT email FROM users WHERE note LIKE '100%%' AND tenant_id = %s",
+        dialect="postgres",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params=("tenant-a",),
+        strict_tenant_binding=True,
+    )
+    # Dollar-named placeholder ($tid)
+    policy.check_sql(
+        "SELECT email FROM users WHERE tenant_id = $tid",
+        dialect="sqlite",
+        require_tenant_column="tenant_id",
+        trusted_tenant_id="tenant-a",
+        params={"tid": "tenant-a"},
+        strict_tenant_binding=True,
+    )

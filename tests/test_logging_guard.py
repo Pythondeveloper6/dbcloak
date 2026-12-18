@@ -173,3 +173,53 @@ def test_audit_resume_and_corruption(tmp_path):
     path.write_text(path.read_text()[:-1])
     with pytest.raises(ValueError, match="failed chain verification"):
         HashChainedAuditSink(path)
+
+
+@pytest.mark.parametrize("raw", [123, 2500, 1.5])
+def test_numeric_values_in_structured_logs_and_telemetry(raw):
+    session = Masker(
+        Policy({"pay": {"code": transforms.token("code")}}), vault=MemoryVault()
+    ).session()
+    session.mask([{"code": raw}], source="pay")
+    guard = RedactingFilter(sessions=[session])
+    record = logging.makeLogRecord(
+        {
+            "msg": "public metrics",
+            "payload": {"count": raw, "exact": str(raw), "metric": 999, "flag": True},
+        }
+    )
+    guard.filter(record)
+    assert record.payload == {
+        "count": "[REDACTED]",
+        "exact": "[REDACTED]",
+        "metric": 999,
+        "flag": True,
+    }
+    payload = {"payload": {"count": raw, "metric": 999, "flag": True}}
+    assert sanitize_telemetry(payload, sessions=[session])["payload"] == {
+        "count": "[REDACTED]",
+        "metric": 999,
+        "flag": True,
+    }
+    assert sanitize_telemetry(payload, numeric_values=[raw, True])["payload"] == {
+        "count": "[REDACTED]",
+        "metric": 999,
+        "flag": True,
+    }
+    session.forget("code", raw)
+    record = logging.makeLogRecord({"msg": "public", "payload": {"count": raw}})
+    guard.filter(record)
+    assert record.payload["count"] == raw
+    assert sanitize_telemetry(payload, sessions=[session])["payload"]["count"] == raw
+
+
+def test_audit_valid_prefix_passes_without_external_anchor():
+    lines: list[str] = []
+    sink = HashChainedAuditSink(lines)
+    masker = Masker(Policy({"people": {"email": transforms.token("email")}}), on_event=sink)
+    session = masker.session(session_id="prefix")
+    session.mask([{"email": RAW}], source="people")
+    session.mask([{"email": "other@example.com"}], source="people")
+    assert len(lines) >= 2
+    assert HashChainedAuditSink.verify_chain(lines)
+    assert HashChainedAuditSink.verify_chain(lines[:1])

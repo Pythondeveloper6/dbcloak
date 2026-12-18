@@ -55,6 +55,11 @@ class ToolArgPolicy:
     can_send: Callable[..., bool] | None = None
     max_depth: int = 16
     require_session_id: bool = False
+    raw_substring_min_length: int = 4
+
+    def __post_init__(self) -> None:
+        if self.raw_substring_min_length < 1:
+            raise ValueError("raw_substring_min_length must be at least 1")
 
 
 def guard_tool_args(
@@ -99,19 +104,23 @@ def guard_tool_args(
             raw = record.raw_value
             if isinstance(segment, str):
                 if isinstance(raw, str) and raw:
-                    if (len(raw) >= 4 and raw in segment) or (len(raw) < 4 and raw == segment):
+                    if segment == raw or (
+                        len(raw) >= policy.raw_substring_min_length and raw in segment
+                    ):
                         raise UnauthorizedUnmaskError(
                             "protected raw value is not permitted in tool argument"
                         )
-                elif type(raw) in (int, float) and len(str(raw)) >= 4 and str(raw) in segment:
-                    raise UnauthorizedUnmaskError(
-                        "protected raw value is not permitted in tool argument"
-                    )
-            elif (
-                type(segment) in (int, float)
-                and type(raw) in (int, float)
-                and len(str(raw)) >= 4
-                and segment == raw
+                elif type(raw) in (int, float):
+                    raw_text = str(raw)
+                    if segment == raw_text or (
+                        len(raw_text) >= policy.raw_substring_min_length and raw_text in segment
+                    ):
+                        raise UnauthorizedUnmaskError(
+                            "protected raw value is not permitted in tool argument"
+                        )
+            elif type(segment) in (int, float) and (
+                (type(raw) in (int, float) and segment == raw)
+                or (isinstance(raw, str) and raw and str(segment) == raw)
             ):
                 raise UnauthorizedUnmaskError(
                     "protected raw value is not permitted in tool argument"
@@ -183,11 +192,11 @@ def guard_tool_args(
             for key, item in value.items():
                 if not isinstance(key, str):
                     raise PolicyError("tool argument keys must be strings")
+                check_raw(key, path)
                 if policy.strict and any(c in key for c in ".[ ]" if c != " "):
                     raise PolicyError("tool argument key contains reserved path syntax")
                 if TOKEN_RE.search(key):
                     raise PolicyError("tool argument keys cannot contain tokens")
-                check_raw(key, path)
                 child = f"{path}.{key}" if path else key
                 out[key] = walk(item, child, depth + 1)
             return out
@@ -211,6 +220,7 @@ def guard_tool_result(
     format: OutputFormat = "json",
     text_fields: Collection[str] | None = None,
     strict: bool = False,
+    max_rows: int | None = None,
 ) -> Any:
     """Mask untrusted tool output before it enters model context."""
     if result is None:
@@ -245,7 +255,15 @@ def guard_tool_result(
         return "[REDACTED]"
 
     if source is not None:
-        batch = session.mask(result, source=source)
+        if format == "batch" and (recognizers or scrub_patterns):
+            raise PolicyError(
+                "recognizers and scrub_patterns are not supported with format='batch'"
+            )
+        batch = (
+            session.mask(result, source=source)
+            if max_rows is None
+            else session.mask(result, source=source, max_rows=max_rows)
+        )
         # Batch objects retain their structured form; only rendered formats get extra scrubbing.
         if format == "batch":
             return batch
@@ -256,7 +274,7 @@ def guard_tool_result(
             if format == "dicts"
             else batch.to_json()
         )
-        return walk(rendered, 0) if (recognizers or scrub_patterns) else rendered
+        return walk(rendered, 0) if (recognizers or scrub_patterns or strict) else rendered
     return walk(result, 0)
 
 
@@ -272,6 +290,7 @@ class ToolSpec:
     arg_policy: ToolArgPolicy | None = None
     recognizers: Sequence[Any] = ()
     scrub_patterns: Sequence[re.Pattern[str] | str] = ()
+    strict: bool = False
 
     def __post_init__(self) -> None:
         if self.output not in ("dicts", "json", "markdown", "batch"):
@@ -281,7 +300,7 @@ class ToolSpec:
     def _render(self, session: MaskSession, result: Any) -> Any:
         if result is None:
             return None
-        if self.recognizers or self.scrub_patterns:
+        if self.strict or self.recognizers or self.scrub_patterns:
             return guard_tool_result(
                 session,
                 result,
@@ -289,6 +308,8 @@ class ToolSpec:
                 recognizers=self.recognizers,
                 scrub_patterns=self.scrub_patterns,
                 format=self.output,
+                strict=self.strict,
+                max_rows=self.max_rows,
             )
         batch = session.mask(result, source=self.source, max_rows=self.max_rows)
         if self.output == "batch":
@@ -320,6 +341,7 @@ class ToolRegistry:
         arg_policy: ToolArgPolicy | None = None,
         recognizers: Sequence[Any] = (),
         scrub_patterns: Sequence[re.Pattern[str] | str] = (),
+        strict: bool = False,
     ) -> ToolSpec:
         spec = ToolSpec(
             source,
@@ -332,6 +354,7 @@ class ToolRegistry:
             arg_policy,
             recognizers,
             scrub_patterns,
+            strict,
         )
         self._specs[name] = spec
         return spec
@@ -371,6 +394,9 @@ def cloak_tool(
     error_code: str = "TOOL_ERROR",
     arg_policy: ToolArgPolicy | None = None,
     context: ToolContext | None = None,
+    recognizers: Sequence[Any] = (),
+    scrub_patterns: Sequence[re.Pattern[str] | str] = (),
+    strict: bool = False,
 ) -> ToolDecorator:
     """Decorate a tool with guarded arguments, masked results, and safe errors."""
     sanitizing = (
@@ -379,7 +405,17 @@ def cloak_tool(
         else sanitize_errors
     )
     spec = ToolSpec(
-        source, allow or {}, max_rows, output, can_unmask, sanitizing, error_code, arg_policy
+        source,
+        allow or {},
+        max_rows,
+        output,
+        can_unmask,
+        sanitizing,
+        error_code,
+        arg_policy,
+        recognizers,
+        scrub_patterns,
+        strict,
     )
 
     def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:

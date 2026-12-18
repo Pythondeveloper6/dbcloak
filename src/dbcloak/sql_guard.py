@@ -13,67 +13,246 @@ from dbcloak.transforms import DropTransform
 if TYPE_CHECKING:
     from dbcloak.policy import Policy
 
-# Recognizes bind-parameter placeholders of every supported paramstyle, skipping over quoted
-# string/identifier literals so a placeholder-shaped substring inside a literal is left alone.
-# shortcut: does not special-case "::" (Postgres cast) or "@@" (MySQL system vars), so a cast
-# immediately followed by an identifier can be misread as a named placeholder; upgrade this scan
-# to a real tokenizer if that SQL shape needs to be supported.
-_PLACEHOLDER_SCAN = re.compile(
-    r"""
-    (?P<string>'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"|`(?:[^`]|``)*`)
-  | %\((?P<pyformat_name>[A-Za-z_][A-Za-z0-9_]*)\)s
-  | (?P<pyformat_pos>%s)
-  | \$(?P<dollar_num>[0-9]+)
-  | \?(?P<qmark_num>[0-9]+)
-  | :(?P<colon_name>[A-Za-z_][A-Za-z0-9_]*)
-  | @(?P<at_name>[A-Za-z_][A-Za-z0-9_]*)
-  | \$(?P<dollar_name>[A-Za-z_][A-Za-z0-9_]*)
-  | (?P<qmark_pos>\?)
-    """,
-    re.VERBOSE,
-)
+# Variable-length lexemes recognized while scanning outside of quoted/commented regions. Fixed
+# two-character lexemes ("::", "@@", "--", "/*", "%%", "%s") are checked with cheap O(1) slices
+# instead, so only identifier/number-tailed tokens need a compiled pattern.
+_DOLLAR_QUOTE_TAG = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
+_DOLLAR_NUM = re.compile(r"\$([0-9]+)")
+_DOLLAR_NAME = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
+_QMARK_NUM = re.compile(r"\?([0-9]+)")
+_COLON_NAME = re.compile(r":([A-Za-z_][A-Za-z0-9_]*)")
+_AT_NAME = re.compile(r"@([A-Za-z_][A-Za-z0-9_]*)")
+_AT_AT_NAME = re.compile(r"@@[A-Za-z_][A-Za-z0-9_]*")
+_PYFORMAT_NAMED = re.compile(r"%\(([A-Za-z_][A-Za-z0-9_]*)\)s")
+
+_BACKSLASH_ESCAPE_DIALECTS = frozenset({"mysql", "mariadb", "bigquery", "spark", "hive"})
+_NESTED_COMMENT_DIALECTS = frozenset({"postgres", "postgresql", "duckdb", "snowflake"})
+_HASH_COMMENT_DIALECTS = frozenset({"mysql", "mariadb"})
 
 
-def _normalize_placeholders(sql: str) -> tuple[str, dict[str, dict[str, Any]]]:
+def _normalize_placeholders(
+    sql: str, *, dialect: str | None = None
+) -> tuple[str, dict[str, dict[str, Any]], set[str]]:
     """Rewrite every bind-parameter placeholder to a unique named placeholder sqlglot can parse.
 
-    Returns the rewritten SQL plus a map of synthetic name -> original placeholder spec
+    A linear-time character scan skips over quoted string/identifier literals, dollar-quoted
+    strings, line/block comments (failing closed on an unterminated block comment), Postgres
+    ``::`` casts and MySQL ``@@`` system variables, so placeholder-shaped text inside any of
+    those is left untouched.
+
+    Returns the rewritten SQL, a map of synthetic name -> original placeholder spec
     (``{"kind": "named", "name": ...}``, ``{"kind": "positional", "pos": ...}`` or
-    ``{"kind": "numbered", "num": ...}``), so later lookups can resolve back to the caller's
-    bound parameters regardless of paramstyle (``:name``, ``%(name)s``, ``@name``, ``$name``,
-    ``?``, ``%s``, ``$1``, ``?1``).
+    ``{"kind": "numbered", "num": ...}``), and the set of distinct placeholder styles observed
+    (``"pyformat_named"``, ``"pyformat_pos"``, ``"dollar_num"``, ``"qmark_num"``,
+    ``"colon_named"``, ``"at_named"``, ``"dollar_named"``, ``"qmark"``).
     """
     specs: dict[str, dict[str, Any]] = {}
+    styles: set[str] = set()
     counter = 0
     positional = 0
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    backslash_escapes = dialect in _BACKSLASH_ESCAPE_DIALECTS
+    nested_comments = dialect in _NESTED_COMMENT_DIALECTS
+    hash_comments = dialect in _HASH_COMMENT_DIALECTS
 
-    def replace(match: re.Match[str]) -> str:
-        nonlocal counter, positional
-        if match.group("string") is not None:
-            return match[0]
+    def emit(style: str, spec: dict[str, Any]) -> str:
+        nonlocal counter
         name = f"__dbc_ph_{counter}__"
         counter += 1
-        if match.group("pyformat_name") is not None:
-            specs[name] = {"kind": "named", "name": match.group("pyformat_name")}
-        elif match.group("pyformat_pos") is not None:
-            specs[name] = {"kind": "positional", "pos": positional}
-            positional += 1
-        elif match.group("dollar_num") is not None:
-            specs[name] = {"kind": "numbered", "num": int(match.group("dollar_num"))}
-        elif match.group("qmark_num") is not None:
-            specs[name] = {"kind": "numbered", "num": int(match.group("qmark_num"))}
-        elif match.group("colon_name") is not None:
-            specs[name] = {"kind": "named", "name": match.group("colon_name")}
-        elif match.group("at_name") is not None:
-            specs[name] = {"kind": "named", "name": match.group("at_name")}
-        elif match.group("dollar_name") is not None:
-            specs[name] = {"kind": "named", "name": match.group("dollar_name")}
-        else:
-            specs[name] = {"kind": "positional", "pos": positional}
-            positional += 1
+        specs[name] = spec
+        styles.add(style)
         return f":{name}"
 
-    return _PLACEHOLDER_SCAN.sub(replace, sql), specs
+    while i < n:
+        c = sql[i]
+
+        if c == "'":
+            j = i + 1
+            while j < n:
+                if backslash_escapes and sql[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            else:
+                j = n
+            out.append(sql[i:j])
+            i = j
+            continue
+
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if sql[j] == '"':
+                    if j + 1 < n and sql[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            else:
+                j = n
+            out.append(sql[i:j])
+            i = j
+            continue
+
+        if c == "`":
+            j = i + 1
+            while j < n:
+                if sql[j] == "`":
+                    if j + 1 < n and sql[j + 1] == "`":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            else:
+                j = n
+            out.append(sql[i:j])
+            i = j
+            continue
+
+        if sql[i : i + 2] == "--":
+            j = sql.find("\n", i)
+            j = n if j == -1 else j
+            out.append(sql[i:j])
+            i = j
+            continue
+
+        if c == "#" and hash_comments:
+            j = sql.find("\n", i)
+            j = n if j == -1 else j
+            out.append(sql[i:j])
+            i = j
+            continue
+
+        if sql[i : i + 2] == "/*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if nested_comments and sql[j : j + 2] == "/*":
+                    depth += 1
+                    j += 2
+                elif sql[j : j + 2] == "*/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            if depth > 0:
+                raise SQLGuardError("Unterminated SQL comment")
+            out.append(sql[i:j])
+            i = j
+            continue
+
+        if sql[i : i + 2] == "::":
+            out.append("::")
+            i += 2
+            continue
+
+        if sql[i : i + 2] == "@@":
+            match = _AT_AT_NAME.match(sql, i)
+            if match:
+                out.append(match[0])
+                i = match.end()
+            else:
+                out.append("@@")
+                i += 2
+            continue
+
+        if c == "$":
+            tag_match = _DOLLAR_QUOTE_TAG.match(sql, i)
+            if tag_match:
+                tag = tag_match[0]
+                end = sql.find(tag, tag_match.end())
+                if end == -1:
+                    out.append(sql[i:])
+                    i = n
+                else:
+                    end_full = end + len(tag)
+                    out.append(sql[i:end_full])
+                    i = end_full
+                continue
+            num_match = _DOLLAR_NUM.match(sql, i)
+            if num_match:
+                num = int(num_match[1])
+                if num == 0:
+                    raise SQLGuardError("Invalid numbered placeholder $0")
+                out.append(emit("dollar_num", {"kind": "numbered", "num": num}))
+                i = num_match.end()
+                continue
+            name_match = _DOLLAR_NAME.match(sql, i)
+            if name_match:
+                out.append(emit("dollar_named", {"kind": "named", "name": name_match[1]}))
+                i = name_match.end()
+                continue
+            out.append(c)
+            i += 1
+            continue
+
+        if c == "?":
+            num_match = _QMARK_NUM.match(sql, i)
+            if num_match:
+                num = int(num_match[1])
+                if num == 0:
+                    raise SQLGuardError("Invalid numbered placeholder ?0")
+                out.append(emit("qmark_num", {"kind": "numbered", "num": num}))
+                i = num_match.end()
+                continue
+            out.append(emit("qmark", {"kind": "positional", "pos": positional}))
+            positional += 1
+            i += 1
+            continue
+
+        if c == ":":
+            name_match = _COLON_NAME.match(sql, i)
+            if name_match:
+                out.append(emit("colon_named", {"kind": "named", "name": name_match[1]}))
+                i = name_match.end()
+                continue
+            out.append(c)
+            i += 1
+            continue
+
+        if c == "@":
+            name_match = _AT_NAME.match(sql, i)
+            if name_match:
+                out.append(emit("at_named", {"kind": "named", "name": name_match[1]}))
+                i = name_match.end()
+                continue
+            out.append(c)
+            i += 1
+            continue
+
+        if c == "%":
+            named_match = _PYFORMAT_NAMED.match(sql, i)
+            if named_match:
+                out.append(emit("pyformat_named", {"kind": "named", "name": named_match[1]}))
+                i = named_match.end()
+                continue
+            if sql[i : i + 2] == "%%":
+                out.append("%%")
+                i += 2
+                continue
+            if sql[i : i + 2] == "%s":
+                out.append(emit("pyformat_pos", {"kind": "positional", "pos": positional}))
+                positional += 1
+                i += 2
+                continue
+            out.append(c)
+            i += 1
+            continue
+
+        out.append(c)
+        i += 1
+
+    return "".join(out), specs, styles
 
 
 def check_sql(
@@ -129,7 +308,9 @@ def check_sql(
             return is_query(node.this) and is_query(node.expression)
         return isinstance(node, exp.Select)
 
-    normalized_sql, placeholder_specs = _normalize_placeholders(sql)
+    normalized_sql, placeholder_specs, observed_styles = _normalize_placeholders(
+        sql, dialect=dialect
+    )
 
     try:
         statements = sqlglot.parse(normalized_sql, read=dialect)
@@ -274,6 +455,8 @@ def check_sql(
                 raise SQLGuardError(
                     "trusted_tenant_id must be a non-bool int when tenant_id_type='int'"
                 )
+        if (strict_tenant_binding or params is not None) and len(observed_styles) > 1:
+            raise SQLGuardError("Ambiguous or mixed SQL parameter styles")
         trusted = trusted_tenant_id
         parts = require_tenant_column.split(".")
         target_column = parts[-1].casefold()
@@ -339,6 +522,8 @@ def check_sql(
             if effective_table is not None and column.table.casefold() != effective_table:
                 return None
             value_node = sides[1] if sides[0] is column else sides[0]
+            if isinstance(value_node, exp.Cast):
+                value_node = value_node.this
             if isinstance(value_node, exp.Literal):
                 return "match" if literal_matches(value_node) else "mismatch"
             if isinstance(value_node, exp.Placeholder):

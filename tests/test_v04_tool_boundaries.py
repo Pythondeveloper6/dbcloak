@@ -6,7 +6,12 @@ import pytest
 
 from dbcloak import Masker, Policy
 from dbcloak import transforms as t
-from dbcloak.exceptions import PolicyError, TokenResolutionError, UnauthorizedUnmaskError
+from dbcloak.exceptions import (
+    PolicyError,
+    RowLimitExceeded,
+    TokenResolutionError,
+    UnauthorizedUnmaskError,
+)
 from dbcloak.tools import (
     SanitizedToolError,
     ToolArgPolicy,
@@ -244,3 +249,120 @@ async def test_async_error_sanitized(setup):
     with pytest.raises(SanitizedToolError) as exc:
         await fail()
     assert "ada@example.test" not in str(exc.value)
+
+
+@pytest.mark.parametrize("raw", [123, -5, 0, 1.5, "ab"])
+def test_short_raw_arguments_are_blocked(raw):
+    session = Masker(Policy({"pay": {"code": t.token("code")}})).session(tenant_id="tenant")
+    token = session.mask([{"code": raw}], source="pay").to_dicts()[0]["code"]
+    context = ToolContext(tenant_id="tenant")
+    policy = ToolArgPolicy(paths={"code": {"code"}, "meta.x": set(), "public": set()})
+    tool = Mock()
+
+    def fake_tool(**kwargs):
+        return tool(**kwargs)
+
+    wrapped = cloak_tool(session, arg_policy=policy, context=context)(fake_tool)
+    blocked = [{"code": raw}, {"code": str(raw)}, {"meta": {"x": raw}}, {str(raw): "ok"}]
+    for payload in blocked:
+        with pytest.raises(UnauthorizedUnmaskError) as exc:
+            wrapped(**payload)
+        assert str(raw) not in str(exc.value)
+    tool.assert_not_called()
+    assert guard_tool_args(
+        session, {"code": token, "public": 999}, policy=policy, context=context
+    ) == {"code": raw, "public": 999}
+    assert guard_tool_args(session, {"public": "public"}, policy=policy, context=context) == {
+        "public": "public"
+    }
+
+
+def test_numeric_raw_substring_threshold_and_bool():
+    session = Masker(Policy({"pay": {"code": t.token("code")}})).session(tenant_id="tenant")
+    token = session.mask([{"code": 123}], source="pay").to_dicts()[0]["code"]
+    context = ToolContext(tenant_id="tenant")
+    policy = ToolArgPolicy(paths={"code": {"code"}})
+    assert guard_tool_args(session, {"code": "order-12345"}, policy=policy, context=context)
+    with pytest.raises(UnauthorizedUnmaskError):
+        guard_tool_args(session, {"code": "123"}, policy=policy, context=context)
+    with pytest.raises(UnauthorizedUnmaskError):
+        guard_tool_args(
+            session,
+            {"code": f"{token} 12345"},
+            policy=ToolArgPolicy(paths=policy.paths, raw_substring_min_length=3),
+            context=context,
+        )
+    with pytest.raises(UnauthorizedUnmaskError):
+        guard_tool_args(
+            session,
+            {"code": "order-12345"},
+            policy=ToolArgPolicy(paths=policy.paths, raw_substring_min_length=3),
+            context=context,
+        )
+    assert guard_tool_args(session, {"code": True}, policy=policy, context=context)["code"] is True
+    zero = Masker(Policy({"pay": {"code": t.token("code")}})).session(tenant_id="tenant")
+    zero.mask([{"code": 0}], source="pay")
+    assert guard_tool_args(zero, {"code": False}, policy=policy, context=context)["code"] is False
+
+
+@pytest.mark.parametrize("output", ["dicts", "json", "markdown", "batch"])
+def test_scrubbed_results_keep_row_limit(setup, output):
+    session, _ = setup
+    rows = [{"email": f"user{i}@example.test", "phone": "SECRET"} for i in range(3)]
+    with pytest.raises(RowLimitExceeded):
+        guard_tool_result(
+            session,
+            rows,
+            source="users",
+            format=output,
+            max_rows=2,
+            scrub_patterns=["SECRET"] if output != "batch" else (),
+        )
+
+    @cloak_tool(
+        session,
+        source="users",
+        output=output,
+        max_rows=2,
+        scrub_patterns=["SECRET"] if output != "batch" else (),
+    )
+    def tool():
+        return rows
+
+    with pytest.raises(RowLimitExceeded):
+        tool()
+
+
+@pytest.mark.parametrize("output", ["dicts", "json", "markdown", "batch"])
+def test_strict_result_modes(setup, output):
+    session, _ = setup
+    if output == "batch":
+        with pytest.raises(PolicyError, match="not supported"):
+            guard_tool_result(
+                session,
+                [{"email": "public"}],
+                source="users",
+                format=output,
+                scrub_patterns=["public"],
+            )
+        with pytest.raises(PolicyError, match="not supported"):
+            cloak_tool(session, source="users", output=output, scrub_patterns=["public"])(
+                lambda: []
+            )()
+    else:
+        assert (
+            guard_tool_result(
+                session, [{"email": "public"}], source="users", format=output, strict=True
+            )
+            is not None
+        )
+        assert (
+            cloak_tool(session, source="users", output=output, strict=True)(
+                lambda: [{"email": "public"}]
+            )()
+            is not None
+        )
+    with pytest.raises(PolicyError):
+        guard_tool_result(session, {"nested": [object()]}, strict=True)
+    with pytest.raises(PolicyError):
+        cloak_tool(session, strict=True)(lambda: {"nested": [object()]})()

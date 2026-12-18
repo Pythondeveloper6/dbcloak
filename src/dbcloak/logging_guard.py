@@ -36,18 +36,25 @@ _GENESIS = "0" * 64
 _STANDARD_FIELDS = frozenset(logging.makeLogRecord({}).__dict__)
 
 
-def _session_values(sessions: Iterable[Any]) -> tuple[set[str], bool]:
+def _session_values(sessions: Iterable[Any]) -> tuple[set[str], set[int | float], bool]:
     result: set[str] = set()
+    numeric: set[int | float] = set()
     failed = False
     for session in sessions:
         try:
             records = session._vault.list_records(
                 tenant_id=session.tenant_id, session_id=session.session_id
             )
-            result.update(r.raw_value for r in records if isinstance(r.raw_value, str))
+            for record in records:
+                raw = record.raw_value
+                if isinstance(raw, str):
+                    result.add(raw)
+                elif type(raw) in (int, float):
+                    numeric.add(raw)
+                    result.add(str(raw))
         except Exception:
             failed = True
-    return result, failed
+    return result, numeric, failed
 
 
 def _redact(
@@ -73,10 +80,13 @@ def _copy(
     sensitive_keys: Collection[str],
     depth: int,
     seen: set[int],
+    numeric_values: Collection[int | float] = (),
 ) -> Any:
     if depth < 0:
         return placeholder
     if isinstance(value, str):
+        if value in {str(n) for n in numeric_values}:
+            return placeholder
         return _redact(value, values, patterns, placeholder)
     if isinstance(value, (bytes, bytearray)):
         return _redact(value.decode("utf-8", errors="replace"), values, patterns, placeholder)
@@ -87,7 +97,9 @@ def _copy(
         result = {
             _redact(str(k), values, patterns, placeholder): placeholder
             if str(k).lower() in sensitive_keys
-            else _copy(v, values, patterns, placeholder, sensitive_keys, depth - 1, seen)
+            else _copy(
+                v, values, patterns, placeholder, sensitive_keys, depth - 1, seen, numeric_values
+            )
             for k, v in value.items()
         }
         seen.remove(id(value))
@@ -97,10 +109,13 @@ def _copy(
             return placeholder
         seen.add(id(value))
         parts = [
-            _copy(v, values, patterns, placeholder, sensitive_keys, depth - 1, seen) for v in value
+            _copy(v, values, patterns, placeholder, sensitive_keys, depth - 1, seen, numeric_values)
+            for v in value
         ]
         seen.remove(id(value))
         return tuple(parts) if isinstance(value, tuple) else parts
+    if type(value) in (int, float) and value in numeric_values:
+        return placeholder
     if value is None or isinstance(value, (bool, int, float)):
         return value
     return f"<{type(value).__name__} {placeholder}>"
@@ -113,6 +128,7 @@ class RedactingFilter(logging.Filter):
         self,
         *,
         values: Iterable[str] = (),
+        numeric_values: Iterable[int | float] = (),
         sessions: Iterable[Any] = (),
         patterns: Iterable[re.Pattern[str] | str] = (),
         placeholder: str = "[REDACTED]",
@@ -122,6 +138,7 @@ class RedactingFilter(logging.Filter):
         super().__init__()
         self._lock = threading.RLock()
         self._static_values = set(values)
+        self._numeric_values = {v for v in numeric_values if type(v) in (int, float)}
         self._sessions = list(sessions)
         self._patterns = tuple(re.compile(p) if isinstance(p, str) else p for p in patterns)
         self._sensitive_keys = frozenset(k.lower() for k in sensitive_keys)
@@ -151,8 +168,9 @@ class RedactingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             with self._lock:
-                discovered, failed = _session_values(self._sessions)
+                discovered, discovered_numeric, failed = _session_values(self._sessions)
                 values = self._static_values | discovered
+                numeric_values = self._numeric_values | discovered_numeric
                 patterns = self._patterns
             if failed:
                 raise RuntimeError("session value lookup failed")
@@ -196,6 +214,7 @@ class RedactingFilter(logging.Filter):
                         self._sensitive_keys,
                         32,
                         set(),
+                        numeric_values,
                     )
                 )
         except Exception:
@@ -221,7 +240,7 @@ def sanitize_exception(
     """Return a compact redacted exception chain."""
     if code is not None:
         return f"[{code}] {type(exc).__name__}"
-    discovered, failed = _session_values(sessions)
+    discovered, _, failed = _session_values(sessions)
     if failed:
         return f"{type(exc).__name__}: {placeholder}"
     all_values = set(values) | discovered
@@ -250,7 +269,7 @@ def safe_repr(
     placeholder: str = "[REDACTED]",
 ) -> str:
     """Return a bounded representation, omitting known raw fields."""
-    discovered, failed = _session_values(sessions)
+    discovered, numeric, failed = _session_values(sessions)
     if failed:
         return placeholder[:max_length]
     if all(hasattr(obj, name) for name in ("token", "namespace", "raw_value")):
@@ -265,6 +284,7 @@ def safe_repr(
         DEFAULT_SENSITIVE_KEYS,
         32,
         set(),
+        numeric,
     )
     return _redact(repr(cleaned), set(values) | discovered, patterns, placeholder)[:max_length]
 
@@ -273,6 +293,7 @@ def sanitize_telemetry(
     payload: Any,
     *,
     values: Iterable[str] = (),
+    numeric_values: Iterable[int | float] = (),
     sessions: Iterable[Any] = (),
     patterns: Iterable[re.Pattern[str] | str] = (),
     sensitive_keys: Collection[str] = DEFAULT_SENSITIVE_KEYS,
@@ -280,7 +301,7 @@ def sanitize_telemetry(
     max_depth: int = 32,
 ) -> Any:
     """Copy telemetry containers while masking sensitive keys and strings."""
-    discovered, failed = _session_values(sessions)
+    discovered, discovered_numeric, failed = _session_values(sessions)
     if failed:
         return placeholder
     return _copy(
@@ -291,6 +312,7 @@ def sanitize_telemetry(
         {key.lower() for key in sensitive_keys},
         max_depth,
         set(),
+        discovered_numeric | {v for v in numeric_values if type(v) in (int, float)},
     )
 
 
