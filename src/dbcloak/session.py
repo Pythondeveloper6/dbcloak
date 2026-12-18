@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+import time
 from collections.abc import (
     AsyncIterable,
     AsyncIterator,
@@ -28,6 +29,7 @@ from dbcloak.exceptions import (
     TokenResolutionError,
     UnauthorizedUnmaskError,
     UnmappedFieldError,
+    VaultError,
 )
 from dbcloak.parser import (
     NEAR_MISS_RE,
@@ -177,7 +179,12 @@ def _clean_copy(value: Any) -> Any:
 
 
 class MaskSession:
-    """One conversation's masking scope, bound to ``(tenant_id, session_id)`` in the vault."""
+    """One conversation's masking scope, bound to ``(tenant_id, session_id)`` in the vault.
+
+    A ``MaskSession`` instance is single-task / single-request scoped: it caches per-call state
+    (nonce, sequence counters, leak-guard values) that is not safe to share across concurrent
+    threads or asyncio tasks without external synchronization. Open one session per request/task.
+    """
 
     def __init__(
         self,
@@ -187,13 +194,16 @@ class MaskSession:
         tenant_id: str | None,
         actor_id: str | None,
         clear_on_exit: bool,
+        request_id: str | None = None,
     ) -> None:
         self._masker = masker
         self._policy = masker.policy
         self._vault = masker.vault
+        self._strict = getattr(masker, "strict", False)
         self.session_id = session_id
         self.tenant_id = tenant_id
         self.actor_id = actor_id
+        self.request_id = request_id
         self.clear_on_exit = clear_on_exit
         self._nonce: str | None = None
         self._next_seq: dict[str, int] = {}
@@ -221,6 +231,37 @@ class MaskSession:
             self._seq_seeded = False
             self._next_seq.clear()
             self._key_tokens.clear()
+
+    def _default_unresolved(self, value: UnresolvedBehavior | None) -> UnresolvedBehavior:
+        if value is not None:
+            return value
+        return "raise" if self._strict else "keep"
+
+    def _default_block_urls(self, value: bool | None) -> bool:
+        if value is not None:
+            return value
+        return self._strict
+
+    def forget(self, namespace: str, value: Any) -> int:
+        """Erase every vault record for ``value`` in ``namespace`` across this tenant's sessions.
+
+        Also purges matching entries from this session's local caches. Raises ``VaultError`` if
+        the vault does not implement ``forget_value`` (e.g. a custom ``Vault``); a vault that
+        cannot support cross-session erasure, such as ``RedisVault``, raises
+        ``NotImplementedError``.
+        """
+        forget_value = getattr(self._vault, "forget_value", None)
+        if forget_value is None:
+            raise VaultError(f"{type(self._vault).__name__} does not support forget_value")
+        count: int = forget_value(tenant_id=self.tenant_id, namespace=namespace, raw_value=value)
+        value_type, encoded = encode_value(value)
+        self._key_tokens.pop((namespace, f"{value_type}:{encoded}"), None)
+        if self._eligible is not None:
+            text = str(value)
+            if text in self._eligible:
+                del self._eligible[text]
+                self._pattern = None
+        return count
 
     # -- masking -----------------------------------------------------------------------------
 
@@ -311,6 +352,7 @@ class MaskSession:
             )
 
     def _mask_rows(self, rows: Sequence[Mapping[str, Any]], source: SourceKey) -> MaskedBatch:
+        start = time.monotonic()
         classes: dict[str, str] = {}
         subjects = _MaskSubjects(batch=hasattr(self._vault, "get_or_create_tokens"))
         masked = [self._mask_row(row, source, "", classes, subjects, 0) for row in rows]
@@ -328,6 +370,8 @@ class MaskSession:
             dropped_fields=tuple(_dropped_paths(self._policy.rules_for(source))),
             leak_guard_hits=hits,
             subject_tokens=tuple(subjects),
+            request_id=self.request_id,
+            latency_ms=(time.monotonic() - start) * 1000,
         )
         self._masker._emit(event)
         return MaskedBatch(masked, event)
@@ -511,6 +555,8 @@ class MaskSession:
             metadata = {"source": source, "field": where, "leak_guard": eligible}
             if leak_guard is True and len(str(value)) < _LEAK_GUARD_MIN_LENGTH:
                 metadata["leak_guard_short"] = True
+            if self._masker.tag_metadata is not None:
+                metadata.update(self._masker.tag_metadata(source, where))
             if subjects.prefix:
                 token = subjects.stage(key, (namespace, key[1], value, value_type, metadata))
             else:
@@ -651,6 +697,7 @@ class MaskSession:
         source: str = "<prompt>",
     ) -> str:
         """Mask a free-text prompt (such as a user message) using recognizers and session values."""
+        start = time.monotonic()
         self._ensure_nonce()
         subjects = _MaskSubjects()
         out = _neutralize(text)
@@ -681,6 +728,8 @@ class MaskSession:
                 field_classes={"text": "scrubbed"},
                 leak_guard_hits=hits,
                 subject_tokens=tuple(subjects),
+                request_id=self.request_id,
+                latency_ms=(time.monotonic() - start) * 1000,
             )
         )
         return out
@@ -776,11 +825,20 @@ class MaskSession:
                 if unresolved == "raise":
                     raise TokenResolutionError(f"unknown token {token}")
                 return unresolved_placeholder if unresolved == "placeholder" else None
-            if blocked or (
-                can_unmask is not None and not can_unmask(record.namespace, record.metadata)
-            ):
+            if blocked:
                 denied.append(token)
                 return denied_placeholder
+            if can_unmask is not None:
+                try:
+                    allowed = can_unmask(record.namespace, record.metadata)
+                except Exception:
+                    # Fail closed: any exception from can_unmask must never resolve raw data.
+                    raise UnauthorizedUnmaskError(
+                        f"can_unmask callback failed for namespace {record.namespace!r}"
+                    ) from None
+                if not allowed:
+                    denied.append(token)
+                    return denied_placeholder
             resolved[token] = None
             return convert(record.raw_value)
 
@@ -822,6 +880,7 @@ class MaskSession:
         denied: list[str],
         unknown: Sequence[str] = (),
         repaired: int = 0,
+        latency_ms: float | None = None,
     ) -> None:
         self._masker._emit(
             AuditEvent(
@@ -833,6 +892,8 @@ class MaskSession:
                 subject_tokens=tuple(resolved),
                 unresolved_tokens=len(unknown),
                 repaired_tokens=repaired,
+                request_id=self.request_id,
+                latency_ms=latency_ms,
             )
         )
 
@@ -842,10 +903,10 @@ class MaskSession:
         *,
         can_unmask: CanUnmaskCallback | None = None,
         denied_placeholder: str | None = None,
-        unresolved: UnresolvedBehavior = "keep",
+        unresolved: UnresolvedBehavior | None = None,
         unresolved_placeholder: str = "[UNRESOLVED]",
         repair_near_miss: bool = False,
-        block_urls: bool = False,
+        block_urls: bool | None = None,
     ) -> str:
         """Restore tokens in ``text``.
 
@@ -870,10 +931,10 @@ class MaskSession:
         *,
         can_unmask: CanUnmaskCallback | None = None,
         denied_placeholder: str | None = None,
-        unresolved: UnresolvedBehavior = "keep",
+        unresolved: UnresolvedBehavior | None = None,
         unresolved_placeholder: str = "[UNRESOLVED]",
         repair_near_miss: bool = False,
-        block_urls: bool = False,
+        block_urls: bool | None = None,
     ) -> list[str]:
         """:meth:`unmask` over several texts, with a shared batched vault lookup.
 
@@ -881,6 +942,9 @@ class MaskSession:
         """
         if isinstance(texts, str):
             raise TypeError("texts must be a sequence of strings; use unmask() for one string")
+        start = time.monotonic()
+        unresolved = self._default_unresolved(unresolved)
+        block_urls = self._default_block_urls(block_urls)
         resolved: dict[str, None] = {}
         denied: list[str] = []
         unknown: list[str] = []
@@ -916,7 +980,9 @@ class MaskSession:
                 out.append(self._parse(text, resolver, blocker, block_urls))
             return out
         finally:
-            self._emit_reversal("unmask", resolved, denied, unknown, repaired)
+            self._emit_reversal(
+                "unmask", resolved, denied, unknown, repaired, (time.monotonic() - start) * 1000
+            )
 
     def unmask_data(
         self,
@@ -924,7 +990,7 @@ class MaskSession:
         *,
         can_unmask: CanUnmaskCallback | None = None,
         denied_placeholder: str | None = None,
-        unresolved: UnresolvedBehavior = "keep",
+        unresolved: UnresolvedBehavior | None = None,
         unresolved_placeholder: str = "[UNRESOLVED]",
     ) -> Any:
         """Restore tokens in the string values of nested mappings, lists and tuples.
@@ -933,6 +999,8 @@ class MaskSession:
         longer text are restored as text. Mapping keys are left as they are, mappings come back
         as dicts, and ``obj`` is not modified.
         """
+        start = time.monotonic()
+        unresolved = self._default_unresolved(unresolved)
         resolved: dict[str, None] = {}
         denied: list[str] = []
         unknown: list[str] = []
@@ -980,7 +1048,9 @@ class MaskSession:
             typed = self._resolver(*state, lookup=lookup, convert=lambda raw: raw)
             return walk(obj, 0)
         finally:
-            self._emit_reversal("unmask", resolved, denied, unknown)
+            self._emit_reversal(
+                "unmask", resolved, denied, unknown, latency_ms=(time.monotonic() - start) * 1000
+            )
 
     def unmask_stream(
         self,
@@ -988,11 +1058,14 @@ class MaskSession:
         *,
         can_unmask: CanUnmaskCallback | None = None,
         denied_placeholder: str | None = None,
-        unresolved: UnresolvedBehavior = "keep",
+        unresolved: UnresolvedBehavior | None = None,
         unresolved_placeholder: str = "[UNRESOLVED]",
         repair_near_miss: bool = False,
-        block_urls: bool = False,
+        block_urls: bool | None = None,
     ) -> Iterator[str]:
+        start = time.monotonic()
+        unresolved = self._default_unresolved(unresolved)
+        block_urls = self._default_block_urls(block_urls)
         resolved: dict[str, None] = {}
         denied: list[str] = []
         unknown: list[str] = []
@@ -1025,7 +1098,9 @@ class MaskSession:
                 repair_resolver=repair if repair_near_miss else None,
             )
         finally:
-            self._emit_reversal("unmask", resolved, denied, unknown, repaired)
+            self._emit_reversal(
+                "unmask", resolved, denied, unknown, repaired, (time.monotonic() - start) * 1000
+            )
 
     async def aunmask_stream(
         self,
@@ -1033,11 +1108,14 @@ class MaskSession:
         *,
         can_unmask: CanUnmaskCallback | None = None,
         denied_placeholder: str | None = None,
-        unresolved: UnresolvedBehavior = "keep",
+        unresolved: UnresolvedBehavior | None = None,
         unresolved_placeholder: str = "[UNRESOLVED]",
         repair_near_miss: bool = False,
-        block_urls: bool = False,
+        block_urls: bool | None = None,
     ) -> AsyncIterator[str]:
+        start = time.monotonic()
+        unresolved = self._default_unresolved(unresolved)
+        block_urls = self._default_block_urls(block_urls)
         resolved: dict[str, None] = {}
         denied: list[str] = []
         unknown: list[str] = []
@@ -1071,7 +1149,9 @@ class MaskSession:
             ):
                 yield out
         finally:
-            self._emit_reversal("unmask", resolved, denied, unknown, repaired)
+            self._emit_reversal(
+                "unmask", resolved, denied, unknown, repaired, (time.monotonic() - start) * 1000
+            )
 
     def find_tokens(self, text: str) -> list[str]:
         """All token-shaped strings in ``text``, whether or not they resolve in this session."""
@@ -1111,6 +1191,7 @@ class MaskSession:
         A value that is exactly one token is restored with its original type. Nothing is returned
         unless every token in ``args`` passes.
         """
+        start = time.monotonic()
         resolved: dict[str, None] = {}
         denied: list[str] = []
 
@@ -1124,9 +1205,20 @@ class MaskSession:
             record = self._lookup(token)
             if record is None or record.namespace != expected:
                 raise TokenResolutionError(f"argument {key!r} contains an unknown token {token}")
-            if can_unmask is not None and not can_unmask(record.namespace, record.metadata):
-                denied.append(token)
-                raise UnauthorizedUnmaskError(f"unmasking a {namespace!r} token is not permitted")
+            if can_unmask is not None:
+                try:
+                    allowed = can_unmask(record.namespace, record.metadata)
+                except Exception:
+                    # Fail closed: any exception from can_unmask must never resolve raw data.
+                    denied.append(token)
+                    raise UnauthorizedUnmaskError(
+                        f"can_unmask callback failed for namespace {record.namespace!r}"
+                    ) from None
+                if not allowed:
+                    denied.append(token)
+                    raise UnauthorizedUnmaskError(
+                        f"unmasking a {namespace!r} token is not permitted"
+                    )
             resolved[token] = None
             return record.raw_value
 
@@ -1155,7 +1247,9 @@ class MaskSession:
                 out[key] = walk(value, key, allow.get(key), 0)
             return out
         finally:
-            self._emit_reversal("unmask_args", resolved, denied)
+            self._emit_reversal(
+                "unmask_args", resolved, denied, latency_ms=(time.monotonic() - start) * 1000
+            )
 
     def cloak_tool(
         self,

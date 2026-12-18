@@ -87,7 +87,8 @@ Most LLM privacy tools scan **unstructured text** with heavy NLP/NER models. Whe
 - **Fail-closed schema drift guard (`unmapped="error"`):** Run `policy.validate(User, Order)` (or `policy.validate_keys(...)` for raw SQL) in pytest/CI. If a teammate adds a `tax_id` column in a migration and forgets to classify it, **CI fails before it ever reaches production**.
 - **Cross-table referential integrity:** Shared token namespaces (`users.id` ↔ `orders.user_id`) map `42` to the exact same token across tables so joins stay intact.
 - **Safe stored chat history & RBAC unmask-on-read:** Store the LLM's reply **still tokenized** in `chat_history` (backed by an encrypted `SQLiteVault`), replay tokenized history on Turn 2, and unmask only at render time with `can_unmask=lambda ns, meta: ...`.
-- **Stream-safe & agent-safe:** One bounded linear-time parser powers `unmask()`, `unmask_stream()`, and async `aunmask_stream()` (handles tokens split across 1-char chunks). Namespace-scoped `unmask_args(args, allow=...)` blocks prompt-injected tool calls.
+- **Stream-safe restoration and explicit tool boundaries:** One bounded linear-time parser powers `unmask()`, `unmask_stream()`, and async `aunmask_stream()` (handles tokens split across 1-char chunks). `ToolContext`, `ToolArgPolicy`, and `guard_tool_args()` bind external tool sends to approved destinations, purposes, and argument paths; `guard_tool_result()` masks untrusted tool output.
+- **v0.4.0 security controls:** `Masker(strict=True)` enables stricter restoration defaults; `RetrievalGuard` authorizes retrieved documents and emails before masking; `check_sql()` can require a trusted tenant predicate, with comment-aware placeholder scanning and fail-closed rejection of ambiguous/mixed parameter styles under `strict_tenant_binding=True`. `ToolArgPolicy` blocks known sensitive values by exact match (including short numbers, without coercing `bool`) and configurable substring length; `guard_tool_result()`/`cloak_tool()` preserve `max_rows` alongside free-text scrubbing and enforce `strict=True` consistently. `RedactingFilter`, `sanitize_exception()`, and `HashChainedAuditSink` protect logs and audit trails, including exact known numeric values. Vault TTL and `MaskSession.forget()` support token lifecycle and erasure.
 - **Zero core dependencies:** Pure Python (`>=3.10`), instant install, LLM-agnostic and ORM-agnostic.
 
 ---
@@ -263,6 +264,21 @@ uv run python examples/07_v02_production_features.py
 
 ---
 
+## Reproducible Security Evaluation & Demo
+
+The [Privacy-Aware Customer Support Agent demo](examples/data_leakage_challenge/demo.py) and [deterministic evaluation runner](examples/data_leakage_challenge/evaluate.py) use local fakes and require no API key. Run them with `uv run python examples/data_leakage_challenge/demo.py` and `uv run python examples/data_leakage_challenge/evaluate.py`. The [T01–T48 security suite](tests/security/) — independently designed, informed by the published [Drawerrr AI Data Leakage Safety Challenge](https://www.drawerrr.com/challenge/ai-privacy-and-data-governance/data-leakage-and-privacy-protection) requirements, and not an official Drawerrr test suite — exercises model input, restoration, tool, retrieval, and logging boundaries with captured fake sinks and authorized controls: `uv run pytest -q tests/security/`. See the full [challenge evaluation report](docs/challenge-evaluation.md) for measured numbers and their scope.
+
+## Implemented & Tested vs. Planned
+
+| v0.4.0 status | Capabilities |
+| --- | --- |
+| Implemented and tested | Strict masking defaults; destination- and purpose-bound `guard_tool_args()`; `guard_tool_result()`; pre-mask `RetrievalGuard`; tenant-bound `check_sql()`; logging and audit guards; vault TTL and `forget()`; T01–T48 security regressions. |
+| Planned | Optional Presidio extra, `AsyncVault`, and KMS helpers. |
+
+These controls depend on correct policies, trusted context, and use at each boundary. See the [threat model](docs/threat-model.md), [data flow](docs/data-flow.md), [security limitations](docs/security-limitations.md), and [challenge evaluation](docs/challenge-evaluation.md). No legal anonymity or GDPR/HIPAA compliance claim is implied.
+
+---
+
 ## `dbcloak` vs. Alternatives
 
 | Capability | `dbcloak` | Unstructured NER (Presidio, etc.) | DIY Regex / Dict Script |
@@ -279,7 +295,7 @@ uv run python examples/07_v02_production_features.py
 
 ## Threat Model & Honest Boundaries
 
-`dbcloak` provides **pseudonymization, a fail-closed PII boundary, and auditability**. Be clear about what it does *and does not* do:
+`dbcloak` provides **pseudonymization, policy-driven PII controls, and auditability**. Be clear about what it does *and does not* do:
 - **Does:** Keep classified echo-only fields out of prompts, logs, and stored chat history; prevent dropped ORM fields from being read/decrypted; catch unclassified columns in CI; block SQL column aliasing/exfiltration via `policy.check_sql()`; mask known prompt values via `s.mask_text()`; block cross-namespace tool-call token smuggling; emit structured `AuditEvent` records without raw PII.
 - **Does not:** Make data legally anonymous on its own (quasi-identifiers like `zip + birth_date + job_title` can still re-identify); hide unknown/unlisted names typed by a user; detect SQL aliasing if `policy.check_sql()` is not used.
 

@@ -20,7 +20,15 @@
 1. **DB → LLM:** Policy-driven extraction that drops sensitive columns before they leave your app (and on Django QuerySets, never even selects them in SQL).
 2. **LLM → History → Replay:** Store tokenized LLM replies in your chat history and replay them safely on later turns.
 3. **History → Reader:** Permission-aware unmask-on-read (`can_unmask`) backed by durable encrypted vaults.
-4. **Compliance & CI:** Fail-closed `unmapped="error"` mode, `policy.validate()` schema-drift checks, and structured `AuditEvent` hooks.
+4. **Security & CI:** Fail-closed `unmapped="error"` mode, `policy.validate()` schema-drift checks, and structured `AuditEvent` hooks.
+
+## v0.4.0 Highlights
+
+- `Masker(strict=True)` hardens session defaults; destination- and purpose-bound tool guards control restoration at tool boundaries.
+- `RetrievalGuard` authorizes retrieved content before masking, while SQL tenant binding checks require a trusted tenant predicate.
+- Vault TTL and `MaskSession.forget()` support token expiry and subject erasure.
+- Zero-dependency `logging_guard` utilities sanitize logs; `HashChainedAuditSink` creates verifiable audit trails.
+- The T01–T48 security regression suite exercises model, restoration, tool, retrieval, and logging boundaries.
 
 ## Next Steps
 
@@ -29,5 +37,8 @@
 - [SQL Guard & MCP Agents](sql-and-agents.md)
 - [Masked History & Vaults](vaults.md)
 - [Examples](examples.md)
+- [Data Flow](data-flow.md)
 - [Threat Model](threat-model.md)
+- [Security Limitations](security-limitations.md)
+- [Challenge Evaluation](challenge-evaluation.md)
 - [Going to Production](production.md)

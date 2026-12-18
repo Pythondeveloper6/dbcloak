@@ -82,4 +82,7 @@ nav:
   - Masked History & Vaults: vaults.md
   - Examples: examples.md
   - Threat Model: threat-model.md
+  - Data Flow: data-flow.md
+  - Security Limitations: security-limitations.md
+  - Challenge Evaluation: challenge-evaluation.md
   - Going to Production: production.md
