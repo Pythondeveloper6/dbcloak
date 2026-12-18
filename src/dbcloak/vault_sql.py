@@ -416,6 +416,42 @@ class _SQLVault:
         use_last_used = by == "last_used_at" and self._has_last_used()
         return self._run(lambda tx: tx.purge(cutoff, use_last_used))
 
+    def forget_value(self, *, tenant_id: str | None, namespace: str, raw_value: Any) -> int:
+        """Delete records for ``(tenant_id, namespace, raw_value)`` across the tenant's sessions.
+
+        Records are encrypted per-session, so this scans and decrypts every token row owned by
+        the tenant (O(N) in that tenant's token count) inside one transaction. Legacy records
+        from before the AAD version prefix cannot be decrypted without their original session id
+        and are left untouched.
+        """
+        tenant = json.dumps(tenant_id)
+        tenant_hash = _digest(tenant)
+
+        def matches(session_hash: str, token: str, stored: str) -> bool:
+            if not stored.startswith(_AAD_VERSION):
+                return False
+            aad = _record_aad(tenant_hash, session_hash, "payload", token)
+            data = json.loads(self._decrypt(stored, aad))
+            if data["namespace"] != namespace:
+                return False
+            return bool(decode_value(data["codec"], data["value"]) == raw_value)
+
+        def operation(tx: _Tx) -> int:
+            rows = tx.select(
+                "tokens", ("session", "token_hash", "token", "payload"), {"tenant": tenant_hash}
+            )
+            removed = 0
+            for session_hash, token_hash, token, payload in rows:
+                if matches(session_hash, token, payload):
+                    tx.delete(
+                        "tokens",
+                        {"tenant": tenant_hash, "session": session_hash, "token_hash": token_hash},
+                    )
+                    removed += 1
+            return removed
+
+        return self._run(operation)
+
     def rewrap(self, new_cipher: Cipher, *, batch_size: int = 500) -> int:
         """Rotate ciphertexts and return the number of sessions and tokens re-encrypted.
 

@@ -22,7 +22,18 @@ class TokenRecord:
     value_type: str
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
+    def __repr__(self) -> str:
+        # Never include raw_value or metadata: both may hold sensitive values.
+        return (
+            f"TokenRecord(token={self.token!r}, namespace={self.namespace!r}, "
+            f"value_type={self.value_type!r})"
+        )
 
+    __str__ = __repr__
+
+
+# Re-evaluated fresh on every restore call (never cached across tokens or calls). If it raises
+# any exception, the caller must fail closed: never resolve the raw value for that token.
 CanUnmaskCallback = Callable[[str, Mapping[str, Any]], bool]
 
 
@@ -43,6 +54,8 @@ class AuditEvent:
     subject_tokens: tuple[str, ...] = ()
     unresolved_tokens: int = 0
     repaired_tokens: int = 0
+    request_id: str | None = None
+    latency_ms: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

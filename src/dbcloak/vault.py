@@ -7,11 +7,13 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -94,20 +96,101 @@ class _MemorySession:
     nonce: str | None = None
     by_key: dict[tuple[str, str], str] = field(default_factory=dict)
     by_token: dict[str, TokenRecord] = field(default_factory=dict)
+    last_used_at: float = 0.0
+
+    def __repr__(self) -> str:
+        # Never print raw vault mappings: by_token/by_key values are session secrets.
+        return f"_MemorySession(tokens={len(self.by_token)}, has_nonce={self.nonce is not None})"
+
+    __str__ = __repr__
 
 
 class MemoryVault:
-    """Thread-safe in-process vault, scoped by ``(tenant_id, session_id)``."""
+    """Thread-safe in-process vault, scoped by ``(tenant_id, session_id)``.
 
-    def __init__(self) -> None:
+    ``ttl`` (seconds), if set, expires a session lazily: once ``now - last_used_at`` exceeds it,
+    the session is evicted on its next access and treated as missing (reads fail closed).
+    """
+
+    def __init__(
+        self, ttl: float | None = None, *, clock: Callable[[], float] | None = None
+    ) -> None:
+        if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float))):
+            raise ValueError("ttl must be a positive number or None")
+        if ttl is not None and ttl <= 0:
+            raise ValueError("ttl must be a positive number or None")
         self._lock = threading.Lock()
         self._sessions: dict[tuple[str | None, str], _MemorySession] = {}
+        self._ttl = ttl
+        self._clock = clock if clock is not None else time.time
+
+    def __repr__(self) -> str:
+        return f"MemoryVault(sessions={len(self._sessions)}, ttl={self._ttl})"
+
+    __str__ = __repr__
+
+    def _expired(self, session: _MemorySession) -> bool:
+        return self._ttl is not None and (self._clock() - session.last_used_at) > self._ttl
+
+    def _active_session(
+        self, key: tuple[str | None, str], *, create: bool
+    ) -> _MemorySession | None:
+        """Call only while holding ``self._lock``."""
+        session = self._sessions.get(key)
+        if session is not None and self._expired(session):
+            del self._sessions[key]
+            session = None
+        if session is None and create:
+            session = _MemorySession(last_used_at=self._clock())
+            self._sessions[key] = session
+        elif session is not None:
+            session.last_used_at = self._clock()
+        return session
+
+    def purge(self, *, older_than: float) -> int:
+        """Evict sessions idle for more than ``older_than`` seconds; return tokens removed."""
+        if isinstance(older_than, bool) or not isinstance(older_than, (int, float)):
+            raise ValueError("older_than must be a nonnegative number")
+        if not math.isfinite(older_than) or older_than < 0:
+            raise ValueError("older_than must be a nonnegative number")
+        now = self._clock()
+        removed = 0
+        with self._lock:
+            stale = [
+                key
+                for key, session in self._sessions.items()
+                if (now - session.last_used_at) > older_than
+            ]
+            for key in stale:
+                removed += len(self._sessions.pop(key).by_token)
+        return removed
+
+    def forget_value(self, *, tenant_id: str | None, namespace: str, raw_value: Any) -> int:
+        """Delete every record for ``(tenant_id, namespace, raw_value)`` across all sessions."""
+        removed = 0
+        with self._lock:
+            for key, session in self._sessions.items():
+                if key[0] != tenant_id:
+                    continue
+                doomed = {
+                    token
+                    for token, record in session.by_token.items()
+                    if record.namespace == namespace and record.raw_value == raw_value
+                }
+                if not doomed:
+                    continue
+                for token in doomed:
+                    del session.by_token[token]
+                session.by_key = {k: v for k, v in session.by_key.items() if v not in doomed}
+                removed += len(doomed)
+        return removed
 
     def get_or_create_nonce(
         self, *, session_id: str, tenant_id: str | None, nonce_factory: Callable[[], str]
     ) -> str:
         with self._lock:
-            session = self._sessions.setdefault((tenant_id, session_id), _MemorySession())
+            session = self._active_session((tenant_id, session_id), create=True)
+            assert session is not None
             if session.nonce is None:
                 session.nonce = nonce_factory()
             return session.nonce
@@ -142,7 +225,8 @@ class MemoryVault:
     ) -> dict[tuple[str, str], str]:
         result: dict[tuple[str, str], str] = {}
         with self._lock:
-            session = self._sessions.setdefault((tenant_id, session_id), _MemorySession())
+            session = self._active_session((tenant_id, session_id), create=True)
+            assert session is not None
             for namespace, canonical_key, raw_value, value_type, metadata in items:
                 key = (namespace, canonical_key)
                 token = session.by_key.get(key)
@@ -161,25 +245,25 @@ class MemoryVault:
         self, *, session_id: str, tenant_id: str | None, tokens: Sequence[str]
     ) -> dict[str, TokenRecord]:
         with self._lock:
-            session = self._sessions.get((tenant_id, session_id))
+            session = self._active_session((tenant_id, session_id), create=False)
             known = session.by_token if session else {}
             return {token: known[token] for token in tokens if token in known}
 
     def max_sequences(self, *, session_id: str, tenant_id: str | None) -> dict[str, int]:
         with self._lock:
-            session = self._sessions.get((tenant_id, session_id))
+            session = self._active_session((tenant_id, session_id), create=False)
             return _max_sequences(session.by_token if session else ())
 
     def resolve_token(
         self, *, session_id: str, tenant_id: str | None, token: str
     ) -> TokenRecord | None:
         with self._lock:
-            session = self._sessions.get((tenant_id, session_id))
+            session = self._active_session((tenant_id, session_id), create=False)
             return session.by_token.get(token) if session else None
 
     def list_records(self, *, session_id: str, tenant_id: str | None) -> list[TokenRecord]:
         with self._lock:
-            session = self._sessions.get((tenant_id, session_id))
+            session = self._active_session((tenant_id, session_id), create=False)
             return list(session.by_token.values()) if session else []
 
     def clear_session(self, *, session_id: str, tenant_id: str | None) -> None:
@@ -223,7 +307,9 @@ class SQLiteVault:
     """Durable vault. Values are encrypted with ``cipher``, bound to tenant, session and token.
 
     Deduplication uses an HMAC of the value under a random per-session key (itself encrypted),
-    so the database holds no plaintext values and no unkeyed hashes of them.
+    so the database holds no plaintext values and no unkeyed hashes of them. ``ttl`` (seconds),
+    if set, expires a session lazily on its next access once ``now - last_used_at`` exceeds it
+    (reads fail closed: the session is deleted and treated as missing).
     """
 
     def __init__(
@@ -232,14 +318,22 @@ class SQLiteVault:
         *,
         cipher: Cipher | None = None,
         allow_plaintext: bool = False,
+        ttl: float | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         if cipher is None and not allow_plaintext:
             raise VaultError(
                 "SQLiteVault needs a cipher; pass allow_plaintext=True to store raw values "
                 "unencrypted (local development only)"
             )
+        if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float))):
+            raise ValueError("ttl must be a positive number or None")
+        if ttl is not None and ttl <= 0:
+            raise ValueError("ttl must be a positive number or None")
         self._cipher: Cipher = cipher if cipher is not None else _PlaintextCipher()
         self._lock = threading.Lock()
+        self._ttl = ttl
+        self._clock = clock if clock is not None else time.time
         try:
             self._conn = sqlite3.connect(
                 str(db_path), timeout=10, isolation_level=None, check_same_thread=False
@@ -247,8 +341,16 @@ class SQLiteVault:
             self._conn.execute("PRAGMA journal_mode=WAL")
             for statement in _SCHEMA:
                 self._conn.execute(statement)
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(dbcloak_sessions)")}
+            if "last_used_at" not in columns:
+                self._conn.execute("ALTER TABLE dbcloak_sessions ADD COLUMN last_used_at REAL")
         except sqlite3.Error as exc:
             raise VaultError(f"cannot open SQLite vault: {exc}") from exc
+
+    def __repr__(self) -> str:
+        return f"SQLiteVault(ttl={self._ttl})"
+
+    __str__ = __repr__
 
     def close(self) -> None:
         with self._lock:
@@ -275,21 +377,50 @@ class SQLiteVault:
         except Exception as exc:
             raise VaultError("vault record failed decryption or authentication") from exc
 
+    def _delete_session(self, conn: sqlite3.Connection, tenant: str, session: str) -> None:
+        for table in ("dbcloak_tokens", "dbcloak_sessions"):
+            conn.execute(f"DELETE FROM {table} WHERE tenant = ? AND session = ?", (tenant, session))
+
+    def _expire_if_needed(self, conn: sqlite3.Connection, tenant: str, session: str) -> bool:
+        """Delete the session's rows if TTL-expired; return whether it was deleted."""
+        if self._ttl is None:
+            return False
+        row = conn.execute(
+            "SELECT last_used_at FROM dbcloak_sessions WHERE tenant = ? AND session = ?",
+            (tenant, session),
+        ).fetchone()
+        if row is None or row[0] is None:
+            return False
+        if (self._clock() - row[0]) > self._ttl:
+            self._delete_session(conn, tenant, session)
+            return True
+        return False
+
     def _session_row(
         self, conn: sqlite3.Connection, tenant: str, session: str
     ) -> tuple[str | None, bytes]:
-        """Return (nonce, plaintext lookup key), creating the session row if needed."""
+        """Return (nonce, plaintext lookup key), creating the session row if needed.
+
+        Expires and recreates the session first if it is past its TTL.
+        """
+        self._expire_if_needed(conn, tenant, session)
         aad = _aad(tenant, session, "lookup_key")
+        now = self._clock()
         row = conn.execute(
             "SELECT nonce, lookup_key FROM dbcloak_sessions WHERE tenant = ? AND session = ?",
             (tenant, session),
         ).fetchone()
         if row is not None:
+            conn.execute(
+                "UPDATE dbcloak_sessions SET last_used_at = ? WHERE tenant = ? AND session = ?",
+                (now, tenant, session),
+            )
             return row[0], self._decrypt(row[1], aad)
         key = secrets.token_bytes(32)
         conn.execute(
-            "INSERT INTO dbcloak_sessions (tenant, session, lookup_key) VALUES (?, ?, ?)",
-            (tenant, session, self._cipher.encrypt(key, associated_data=aad)),
+            "INSERT INTO dbcloak_sessions (tenant, session, lookup_key, last_used_at)"
+            " VALUES (?, ?, ?, ?)",
+            (tenant, session, self._cipher.encrypt(key, associated_data=aad), now),
         )
         return None, key
 
@@ -408,6 +539,8 @@ class SQLiteVault:
     ) -> TokenRecord | None:
         tenant = json.dumps(tenant_id)
         with self._transaction("DEFERRED") as conn:
+            if self._expire_if_needed(conn, tenant, session_id):
+                return None
             row = conn.execute(
                 "SELECT payload FROM dbcloak_tokens WHERE tenant = ? AND session = ? AND token = ?",
                 (tenant, session_id, token),
@@ -421,6 +554,8 @@ class SQLiteVault:
         unique = list(dict.fromkeys(tokens))
         rows: list[tuple[str, bytes]] = []
         with self._transaction("DEFERRED") as conn:
+            if self._expire_if_needed(conn, tenant, session_id):
+                return {}
             for start in range(0, len(unique), 500):
                 chunk = unique[start : start + 500]
                 marks = ", ".join("?" * len(chunk))
@@ -432,16 +567,21 @@ class SQLiteVault:
         return {token: self._record(tenant, session_id, token, payload) for token, payload in rows}
 
     def max_sequences(self, *, session_id: str, tenant_id: str | None) -> dict[str, int]:
+        tenant = json.dumps(tenant_id)
         with self._transaction("DEFERRED") as conn:
+            if self._expire_if_needed(conn, tenant, session_id):
+                return {}
             rows = conn.execute(
                 "SELECT token FROM dbcloak_tokens WHERE tenant = ? AND session = ?",
-                (json.dumps(tenant_id), session_id),
+                (tenant, session_id),
             ).fetchall()
         return _max_sequences(row[0] for row in rows)
 
     def list_records(self, *, session_id: str, tenant_id: str | None) -> list[TokenRecord]:
         tenant = json.dumps(tenant_id)
         with self._transaction("DEFERRED") as conn:
+            if self._expire_if_needed(conn, tenant, session_id):
+                return []
             rows = conn.execute(
                 "SELECT token, payload FROM dbcloak_tokens"
                 " WHERE tenant = ? AND session = ? ORDER BY rowid",
@@ -452,10 +592,48 @@ class SQLiteVault:
     def clear_session(self, *, session_id: str, tenant_id: str | None) -> None:
         tenant = json.dumps(tenant_id)
         with self._transaction() as conn:
-            for table in ("dbcloak_tokens", "dbcloak_sessions"):
-                conn.execute(
-                    f"DELETE FROM {table} WHERE tenant = ? AND session = ?", (tenant, session_id)
-                )
+            self._delete_session(conn, tenant, session_id)
+
+    def purge(self, *, older_than: float) -> int:
+        """Delete sessions idle for more than ``older_than`` seconds; return tokens removed."""
+        if isinstance(older_than, bool) or not isinstance(older_than, (int, float)):
+            raise ValueError("older_than must be a nonnegative number")
+        if not math.isfinite(older_than) or older_than < 0:
+            raise ValueError("older_than must be a nonnegative number")
+        cutoff = self._clock() - older_than
+        with self._transaction() as conn:
+            stale = conn.execute(
+                "SELECT tenant, session FROM dbcloak_sessions"
+                " WHERE last_used_at IS NOT NULL AND last_used_at < ?",
+                (cutoff,),
+            ).fetchall()
+            removed = 0
+            for tenant, session in stale:
+                removed += conn.execute(
+                    "SELECT COUNT(*) FROM dbcloak_tokens WHERE tenant = ? AND session = ?",
+                    (tenant, session),
+                ).fetchone()[0]
+                self._delete_session(conn, tenant, session)
+        return removed
+
+    def forget_value(self, *, tenant_id: str | None, namespace: str, raw_value: Any) -> int:
+        """Delete every record for ``(tenant_id, namespace, raw_value)`` across all sessions."""
+        tenant = json.dumps(tenant_id)
+        removed = 0
+        with self._transaction() as conn:
+            rows = conn.execute(
+                "SELECT session, token, payload FROM dbcloak_tokens WHERE tenant = ?",
+                (tenant,),
+            ).fetchall()
+            for session, token, payload in rows:
+                record = self._record(tenant, session, token, payload)
+                if record.namespace == namespace and record.raw_value == raw_value:
+                    conn.execute(
+                        "DELETE FROM dbcloak_tokens WHERE tenant = ? AND session = ? AND token = ?",
+                        (tenant, session, token),
+                    )
+                    removed += 1
+        return removed
 
 
 class FernetCipher:

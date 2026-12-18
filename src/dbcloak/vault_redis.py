@@ -33,6 +33,11 @@ class RedisVault:
 
     A write renews the expiry of all existing keys for the session. The client
     must support WATCH and transactions across the three session keys.
+
+    ``key_prefix`` namespaces keys so one Redis instance can host multiple tenants, but it is
+    not an access control: anyone with command access to this Redis instance can read, write or
+    delete any key regardless of prefix. Protect the instance itself with Redis ACLs (scoped to
+    this vault's key pattern) and TLS in transit.
     """
 
     def __init__(
@@ -214,7 +219,7 @@ class RedisVault:
                 data["value_type"],
                 data["metadata"],
             )
-        except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+        except (ValueError, TypeError, KeyError) as exc:
             raise VaultError("invalid vault record payload") from exc
 
     def resolve_token(
@@ -252,3 +257,9 @@ class RedisVault:
 
     def clear_session(self, *, session_id: str, tenant_id: str | None) -> None:
         self._client.delete(*self._keys(tenant_id, session_id))
+
+    def forget_value(self, *, tenant_id: str | None, namespace: str, raw_value: Any) -> int:
+        raise NotImplementedError(
+            "RedisVault does not maintain a cross-session reverse index; "
+            "use clear_session() or TTL expiry."
+        )

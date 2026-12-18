@@ -1,0 +1,105 @@
+"""Behavioral tests for logging, telemetry, and chained audit guards."""
+
+import copy
+import json
+import logging
+import re
+
+from dbcloak import Masker, Policy, transforms
+from dbcloak.logging_guard import (
+    HashChainedAuditSink,
+    RedactingFilter,
+    safe_repr,
+    sanitize_exception,
+    sanitize_telemetry,
+)
+from dbcloak.types import TokenRecord
+from dbcloak.vault import MemoryVault
+
+RAW = "ana@example.com"
+
+
+def _session():
+    masker = Masker(Policy({"people": {"email": transforms.token("email")}}), vault=MemoryVault())
+    session = masker.session(session_id="s1")
+    session.mask([{"email": RAW}], source="people")
+    return session
+
+
+def test_redacting_filter(caplog):
+    session = _session()
+    logger = logging.getLogger("dbcloak.guard.test")
+    guard = RedactingFilter(sessions=[session], patterns=[re.compile(r"pin=\d+")])
+    caplog.handler.addFilter(guard)
+    try:
+        logger.warning("User %s failed pin=1234", RAW, extra={"details": {"email": RAW}})
+        logger.warning(f"User {RAW} failed")
+        try:
+            raise ValueError(f"failed for {RAW}")
+        except ValueError:
+            logger.exception("operation failed")
+        output = caplog.text
+        assert RAW not in output
+        assert "pin=1234" not in output
+        assert "[REDACTED]" in output
+        assert RAW not in repr(guard)
+        assert RAW not in str(caplog.records[0].details)
+        assert RAW not in caplog.records[2].getMessage()
+        assert RAW not in (caplog.records[2].exc_text or "")
+        guard.add_value("another-secret")
+        guard.remove_session(session)
+        assert "another-secret" not in repr(guard)
+    finally:
+        caplog.handler.removeFilter(guard)
+
+
+def test_exception_and_repr():
+    try:
+        try:
+            raise ValueError(RAW)
+        except ValueError as cause:
+            raise RuntimeError(f"failed {RAW}") from cause
+    except RuntimeError as exc:
+        summary = sanitize_exception(exc, values=[RAW])
+        assert RAW not in summary
+        assert "ValueError" in summary
+        assert sanitize_exception(exc, code="DB_QUERY_FAILED") == "[DB_QUERY_FAILED] RuntimeError"
+    record = TokenRecord("[[email:1]]", "email", RAW, "str")
+    assert RAW not in safe_repr(record)
+    assert RAW not in safe_repr({"nested": {"password": RAW}})
+    assert len(safe_repr("x" * 1000, max_length=24)) <= 24
+
+
+def test_telemetry():
+    session = _session()
+    payload = {
+        "token_count": 4,
+        "tokens_issued": ["[[email:1]]"],
+        "password": "hello",
+        "data": ({"message": RAW}, [f"visit {RAW}"]),
+    }
+    clean = sanitize_telemetry(payload, sessions=[session])
+    assert clean["token_count"] == 4
+    assert clean["tokens_issued"] == ["[[email:1]]"]
+    assert clean["password"] == "[REDACTED]"
+    assert RAW not in repr(clean)
+    assert sanitize_telemetry({"a": {"b": RAW}}, max_depth=1) == {"a": {"b": "[REDACTED]"}}
+
+
+def test_audit_chain():
+    lines: list[str] = []
+    sink = HashChainedAuditSink(lines)
+    masker = Masker(Policy({"people": {"email": transforms.token("email")}}), on_event=sink)
+    session = masker.session(session_id="audit")
+    session.mask([{"email": RAW}], source="people")
+    session.mask([{"email": RAW}], source="people")
+    assert len(lines) >= 2
+    assert HashChainedAuditSink.verify_chain(lines)
+    assert RAW not in "".join(lines)
+    tampered = copy.copy(lines)
+    entry = json.loads(tampered[0])
+    entry["row_count"] = 99
+    tampered[0] = json.dumps(entry)
+    assert not HashChainedAuditSink.verify_chain(tampered)
+    assert not HashChainedAuditSink.verify_chain(lines[1:])
+    assert not HashChainedAuditSink.verify_chain(list(reversed(lines)))

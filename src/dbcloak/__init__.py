@@ -18,6 +18,14 @@ from dbcloak.exceptions import (
     UnmappedFieldError,
     VaultError,
 )
+from dbcloak.logging_guard import (
+    DEFAULT_SENSITIVE_KEYS,
+    HashChainedAuditSink,
+    RedactingFilter,
+    safe_repr,
+    sanitize_exception,
+    sanitize_telemetry,
+)
 from dbcloak.masker import MaskedBatch, Masker, MaskSession
 from dbcloak.metadata import ColumnInfo, MetadataReader, SQLAlchemyMetadataReader
 from dbcloak.policy import Policy
@@ -45,6 +53,7 @@ from dbcloak.vault_redis import RedisVault
 from dbcloak.vault_sql import DBAPIVault, SQLAlchemyVault
 
 __all__ = [
+    "DEFAULT_SENSITIVE_KEYS",
     "AESGCMCipher",
     "AdapterError",
     "AuditEvent",
@@ -57,6 +66,7 @@ __all__ = [
     "ExtractionError",
     "FernetCipher",
     "FidelityReport",
+    "HashChainedAuditSink",
     "KnownValuesRecognizer",
     "MaskSession",
     "MaskedBatch",
@@ -66,6 +76,7 @@ __all__ = [
     "Policy",
     "PolicyError",
     "Recognizer",
+    "RedactingFilter",
     "RedisVault",
     "RegexRecognizer",
     "RowLimitExceeded",
@@ -89,6 +100,9 @@ __all__ = [
     "fidelity_check",
     "known_values",
     "locale_pack",
+    "safe_repr",
+    "sanitize_exception",
+    "sanitize_telemetry",
     "transforms",
     "vault_ddl",
 ]
