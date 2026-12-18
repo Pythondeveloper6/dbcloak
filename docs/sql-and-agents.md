@@ -1,11 +1,13 @@
 # SQL AST Guard & MCP / Agent Tools
 
-When an AI agent writes SQL (Text-to-SQL) or invokes database tools (MCP servers, PydanticAI, LangChain, OpenAI Agents SDK), two additional attack surfaces appear:
+When an AI agent writes SQL (Text-to-SQL) or invokes database tools (MCP servers, PydanticAI, LangChain, OpenAI Agents SDK), several additional attack surfaces appear:
 
 1. **SQL exfiltration tricks** — an LLM uses `SELECT *`, `SELECT ssn AS status`, `SELECT HEX(ssn) AS x`, or a CTE (`WITH c AS (SELECT ssn ...) SELECT ... FROM c`) to bypass output-name filters.
-2. **Confused-deputy tool loops** — a prompt-injected model passes a token from one namespace (`[[order-...-1]]`) into an unrelated tool argument (`user_id`).
+2. **Cross-tenant SQL** — a generated query omits or forges the tenant filter in its `WHERE` clause.
+3. **Confused-deputy tool loops** — a prompt-injected model passes a token from one namespace (`[[order-...-1]]`) into an unrelated tool argument (`user_id`), or sends a token to a destination/purpose it was never authorized for.
+4. **Untrusted retrieval** — a retriever, vector store, or mailbox returns a chunk/email belonging to another tenant or an unauthorized owner, which would otherwise be masked and handed straight to the model.
 
-`dbcloak` handles both cleanly.
+`dbcloak` handles all four.
 
 ---
 
@@ -52,6 +54,44 @@ policy.check_sql("DELETE FROM users WHERE id = 1")
 - **Fail-closed on unknown tables/columns** under `unmapped="error"`.
 - Works across dialects (`postgres`, `tsql`, `mysql`, `sqlite`, `snowflake`, `bigquery`, etc.) and supports ORM model-keyed policies.
 
+### Binding a Tenant Predicate (`require_tenant_column`)
+
+Pass `require_tenant_column`, `trusted_tenant_id`, and (optionally) `tenant_param_names` to additionally require that every `SELECT` branch of the statement has a top-level `WHERE ... AND` conjunct that pins the tenant column — either to a literal matching `trusted_tenant_id`, or to a trusted bind parameter:
+
+```python
+# Literal tenant id: every SELECT must have `WHERE ... tenant_id = 'acme' AND ...`
+policy.check_sql(
+    "SELECT id, email FROM users WHERE tenant_id = 'acme' AND plan = 'pro'",
+    dialect="postgres",
+    require_tenant_column="tenant_id",
+    trusted_tenant_id="acme",
+)
+
+# Bind parameter: only named parameters in `tenant_param_names` are trusted as the tenant value.
+policy.check_sql(
+    "SELECT id, email FROM users WHERE tenant_id = %(tenant)s",
+    dialect="postgres",
+    require_tenant_column="users.tenant_id",   # table-qualified form is also accepted
+    trusted_tenant_id="acme",
+    tenant_param_names={"tenant"},
+)
+
+# Raises SQLGuardError: missing filter, wrong literal, or an untrusted/positional parameter.
+policy.check_sql("SELECT id FROM users", require_tenant_column="tenant_id", trusted_tenant_id="acme")
+policy.check_sql(
+    "SELECT id FROM users WHERE tenant_id = 'other'",
+    require_tenant_column="tenant_id",
+    trusted_tenant_id="acme",
+)
+```
+
+!!! warning "AST checks complement — they do not replace — DB RLS and parameterized queries"
+    `check_sql` (including `require_tenant_column`) is defense-in-depth AST validation only. It
+    catches queries an LLM *writes* with a missing or forged tenant filter, but it is not a
+    substitute for Row-Level Security at the database layer or for parameterized queries at the
+    application layer. Always enforce tenant isolation at the database/RLS layer too, and always
+    bind tenant values as real parameters rather than string-interpolating them into SQL.
+
 ---
 
 ## 2. 1-Line MCP / Agent Tool Wrapper (`@s.cloak_tool`)
@@ -71,8 +111,119 @@ with masker.session() as s:
 ```
 
 What `@s.cloak_tool` does automatically:
-1. **On entry:** Validates and detokenizes `allow`-listed arguments via `s.unmask_args(...)`. Wrong-namespace or disallowed tokens raise `TokenResolutionError` before your DB function ever runs.
+1. **On entry:** Validates and detokenizes `allow`-listed arguments via `s.unmask_args(...)` (or a full `ToolArgPolicy`, below). Wrong-namespace or disallowed tokens raise `TokenResolutionError` before your DB function ever runs.
 2. **On exit:** Masks the returned DB rows (works on dicts, Django QuerySets, SQLAlchemy Results, DB-API cursors, Pydantic models) and returns JSON-ready `dicts` (or `"json"`, `"markdown"`, or `"batch"` via `output=...`).
 
 !!! tip "Integrating with Strict-Schema Tool Frameworks (e.g., FastMCP)"
     Because `@s.cloak_tool` preserves your function's signature, annotate allowlisted parameters as `int | str` (or `str`) if your MCP/agent framework validates incoming JSON tool arguments against type hints before calling the wrapper. Also catch and sanitize DB exception messages inside your tool so raw error strings are not echoed back to the model.
+
+### Destination- and Purpose-Bound Tool Guards
+
+`allow={...}` only says *which namespaces* a tool argument may unmask. When you also need to restrict *where a value is allowed to be sent* — a different concern from whether it may be displayed to the current user — use `ToolContext` and `ToolArgPolicy` with `guard_tool_args` / `guard_tool_result`, or pass them straight to `cloak_tool(..., arg_policy=..., context=...)`:
+
+```python
+from dbcloak.tools import ToolArgPolicy, ToolContext, guard_tool_args, guard_tool_result
+
+context = ToolContext(
+    tenant_id="acme",
+    actor_id="agent-7",
+    destination="internal-crm-tool",   # where this call is going
+    purpose="support-ticket",          # why it's being sent
+    session_id=s.session_id,
+)
+
+policy = ToolArgPolicy(
+    paths={"user_id": {"user"}, "filters.email": {"email"}},  # dotted path -> allowed namespaces
+    allowed_destinations={"internal-crm-tool"},
+    allowed_purposes={"support-ticket", "billing-lookup"},
+    strict=True,   # unknown argument paths raise PolicyError
+    can_send=lambda ctx, namespace, path: ctx.purpose != "billing-lookup" or namespace != "email",
+    max_depth=16,
+)
+
+clean_args = guard_tool_args(s, raw_tool_args, policy=policy, context=context)
+...
+safe_result = guard_tool_result(s, db_rows, source="orders", format="json")
+```
+
+- A value may be **displayed** to a user (ordinary `s.unmask(...)` at render time, gated by `can_unmask`) without ever being eligible to **flow into a tool call** — `ToolArgPolicy`/`guard_tool_args` is the latter, separate gate, checked against `context.destination` / `context.purpose` and the optional `can_send(context, namespace, path)` callback.
+- `guard_tool_result` masks untrusted tool output before it reaches the model — either structured rows via `source=...`, or free text via `recognizers=`/`scrub_patterns=`/`text_fields=`.
+- Wire both into `cloak_tool`: `s.cloak_tool(arg_policy=policy, context=context, ...)` runs `guard_tool_args` on entry and `guard_tool_result` on exit automatically.
+
+### Full-Lifecycle Error Sanitization
+
+`cloak_tool` tracks which stage (`bind`, `execute`, `render`) a tool call failed in. With `sanitize_errors=True` — the default once the session's `Masker` was built with `Masker(policy, vault=vault, strict=True)` — any exception from `execute`/`render` that isn't already an authorization or policy error is passed through `dbcloak.logging_guard.sanitize_exception(...)` and re-raised as a `SanitizedToolError` carrying only `error_code` and a generic message, never the original exception text (which could echo back raw DB errors, stack traces, or unmasked values):
+
+```python
+from dbcloak import Masker
+
+masker = Masker(policy, vault=vault, strict=True)
+
+with masker.session() as s:
+
+    @s.cloak_tool(source="orders", allow={"user_id": "user"}, error_code="ORDERS_TOOL_ERROR")
+    def get_user_orders(user_id: int) -> list[dict]:
+        return run_sql(...)  # a raw DB exception here is sanitized before it reaches the model
+```
+
+`UnauthorizedUnmaskError` and `PolicyError` are always re-raised as-is (they're already safe/intentional signals); you can also pass `sanitize_errors=False` explicitly to opt out.
+
+---
+
+## 3. Retrieval Guard (RAG / Mailboxes)
+
+`dbcloak.retrieval.RetrievalGuard` authorizes retrieved documents, RAG chunks, or emails **before** any masking happens, so unauthorized content never reaches `MaskSession.mask_text` (or the model):
+
+```python
+from dbcloak.retrieval import RetrievalContext, RetrievalGuard, RetrievedItem
+
+guard = RetrievalGuard(
+    authorizer=lambda ctx, item: item.owner_id == ctx.actor_id or "admin" in ctx.roles,
+    require_tenant_match=True,     # drop items whose tenant_id != ctx.tenant_id
+    on_unauthorized="drop",        # or "raise" to raise UnauthorizedUnmaskError instead
+)
+
+ctx = RetrievalContext(tenant_id="acme", actor_id="user-42", roles=("support",))
+
+items = [
+    RetrievedItem(item_id="doc-1", content="...", tenant_id="acme", owner_id="user-42"),
+    RetrievedItem(item_id="doc-2", content="...", tenant_id="other-tenant"),  # dropped
+]
+
+with masker.session(tenant_id="acme") as s:
+    safe_docs = guard.protect_documents(s, ctx, items)
+```
+
+For email-shaped input (dicts or objects with `subject`/`sender`/`body`/`attachments`-style fields), use `protect_emails`, which builds `RetrievedItem`s from common field names and also masks subject/sender/recipient metadata, not just the body:
+
+```python
+safe_emails = guard.protect_emails(s, ctx, raw_emails)
+```
+
+Both methods authorize with `filter_authorized` (which fails closed if `ctx.tenant_id`/`ctx.actor_id` are missing, or if `authorizer` raises) before masking anything, and raise `UnauthorizedUnmaskError` if the `RetrievalContext`'s tenant doesn't match the session's own `tenant_id`.
+
+---
+
+## 4. Logging, Telemetry & Audit Guards (`dbcloak.logging_guard`)
+
+Masking the LLM-facing path isn't enough if raw values still leak through `logger.exception(...)`, APM breadcrumbs, or an audit trail. `dbcloak.logging_guard` is a zero-dependency module for that side:
+
+```python
+import logging
+from dbcloak.logging_guard import HashChainedAuditSink, RedactingFilter, sanitize_exception, sanitize_telemetry
+
+# Attach to any logger/handler: redacts known session values + custom patterns from every record.
+redactor = RedactingFilter(sessions=[s], patterns=[r"\b\d{3}-\d{2}-\d{4}\b"])
+logging.getLogger("myapp").addFilter(redactor)
+
+# One-off exception sanitization (used internally by `cloak_tool`'s error sanitization, above).
+safe_message = sanitize_exception(exc, sessions=[s], code="ORDERS_TOOL_ERROR")
+
+# Sanitize an arbitrary telemetry payload (dict/list tree) before shipping it to an APM/metrics backend.
+safe_payload = sanitize_telemetry({"user_id": 42, "password": "hunter2", "note": raw_email}, sessions=[s])
+```
+
+- `RedactingFilter` pulls known raw values live from each attached session's vault (`session._vault.list_records(...)`) on every record it filters, so newly-tokenized values are covered without re-registering them; it also strips sensitive dict keys (`password`, `api_key`, `ssn`, `raw_value`, ...) from extra log record attributes.
+- `sanitize_exception` walks `__cause__`/`__context__` and returns a short redacted chain; pass `code=...` to collapse it to just `"[CODE] ExceptionType"` with no message text at all (what `cloak_tool` does by default).
+- `sanitize_telemetry` recursively copies a payload, redacting sensitive keys and any known values/patterns, without mutating the original.
+- `HashChainedAuditSink` appends SHA-256 hash-chained JSONL audit entries (each links to the previous entry's hash), so a tampered or deleted entry is detectable; verify a stored log with `HashChainedAuditSink.verify_chain(entries)`.

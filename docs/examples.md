@@ -32,3 +32,15 @@ Demonstrates `policy.check_sql(...)` blocking `SELECT *`, `SELECT ssn AS status`
 
 ## 7. v0.2 Production Features (`07_v02_production_features.py`)
 Showcases `AESGCMCipher` + `SQLAlchemyVault` + `vault_ddl()`, dictionary-seeded `known_values` + `locale_pack("uk")`, `session.mask_text()` for user prompts, `masker.register_tool` centralized tool loops, `block_urls=True`, `session.scan()`, `policy.report()` / `fingerprint()`, and `fidelity_check()`.
+
+## Privacy-Aware Customer Support Agent Challenge Demo & Evaluator
+
+The reproducible `examples/data_leakage_challenge/demo.py` and `evaluate.py` use synthetic customer data and local fakes; no API key or network call is needed. From the repository root, run:
+
+```bash
+uv run python examples/data_leakage_challenge/demo.py
+uv run python examples/data_leakage_challenge/evaluate.py
+uv run python examples/data_leakage_challenge/evaluate.py --json
+```
+
+The demo checks nine scenarios: authorized public summaries; protected model context with joins intact; authorized local restoration; unauthorized viewer denial; destination- and purpose-bound tool access; guarded tool results and retrieval; sanitized logs and a verifiable audit chain; cross-tenant and follow-up-session isolation; and a baseline that leaks without protection. The evaluator measures leakage, restoration, authorized task success, relation consistency, recognizer precision and recall, latency, and audit integrity. See the [Challenge Evaluation](challenge-evaluation.md) for results and limits.
