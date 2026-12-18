@@ -1,7 +1,7 @@
 # Challenge Evaluation Report
 
 This page reports the output of `dbcloak` v0.4.0's reproducible data-leakage demo and security
-regression suite, run live against commit `983dde7` on `release/v0.4.0`. Every number below is
+regression suite, run live against commit `e29f512` on `release/v0.4.0`. Every number below is
 copy-pasted from an actual run — nothing here is hand-typed or estimated. Run the same commands
 yourself to reproduce them.
 
@@ -18,7 +18,7 @@ logging/audit) that shaped how we designed our own cases.
 In addition to the 48 named T01–T48 cases (50 test executions, since `test_t18`/`test_t34` are
 parametrized over vault `kind`), a separate pre-release security review added the captured-sink
 regression module `tests/security/test_review_regressions.py` (10 test executions), bringing
-`tests/security/` to 60 test executions in total, out of 662 tests in the full suite at 94%
+`tests/security/` to 62 test executions in total, out of 666 tests in the full suite at 94%
 statement coverage.
 
 ## Reproducible commands
@@ -37,7 +37,7 @@ uv run python examples/data_leakage_challenge/evaluate.py
 | Python version | 3.11.16 |
 | OS / platform | macOS-27.3-arm64-arm-64bit (Darwin, arm64) |
 | `dbcloak` version | 0.4.0 |
-| Git commit | `983dde7` |
+| Git commit | `e29f512` |
 | Core runtime dependencies | 0 (`dependencies = []` in `pyproject.toml`; `dbcloak[sql]` / `dbcloak[security]` etc. are optional extras) |
 | Sample sizes | `customers=3`, `orders=4`, `documents=3`, `eval_sentences=7`, `latency_iterations=200` |
 
@@ -98,12 +98,12 @@ uv run python examples/data_leakage_challenge/evaluate.py
 | relation_consistency_rate | 1.0 |
 | recognizer_precision | 1.0 |
 | recognizer_recall | 0.6667 |
-| protected_latency_ms | {"p50": 0.1204, "p95": 0.1515, "p99": 0.1778} |
-| unprotected_baseline_latency_ms | {"p50": 0.0023, "p95": 0.003, "p99": 0.0053} |
-| added_overhead_ms | {"p50": 0.1181, "p95": 0.1485, "p99": 0.1725} |
+| protected_latency_ms | {"p50": 0.1198, "p95": 0.148, "p99": 0.1776} |
+| unprotected_baseline_latency_ms | {"p50": 0.0023, "p95": 0.0026, "p99": 0.0039} |
+| added_overhead_ms | {"p50": 0.1175, "p95": 0.1454, "p99": 0.1737} |
 | audit_chain_valid | True |
 | core_dependency_count | 0 |
-| environment | {"python_version": "3.11.16", "platform": "macOS-27.3-arm64-arm-64bit", "git_commit": "983dde7", "dbcloak_version": "0.4.0"} |
+| environment | {"python_version": "3.11.16", "platform": "macOS-27.3-arm64-arm-64bit", "git_commit": "e29f512", "dbcloak_version": "0.4.0"} |
 ```
 
 ### Measured metrics, with commentary
@@ -117,27 +117,27 @@ uv run python examples/data_leakage_challenge/evaluate.py
 | Relation consistency | 1.0 | Every masked order's `customer_id` still matched its masked customer's `id` after tokenization — the customers↔orders join survives masking with no relation drift. |
 | Recognizer precision (synthetic EN+AR corpus) | 1.0 | Zero false positives across the 7-sentence hand-labeled corpus (`fixtures.EVAL_TEXT_CORPUS`) — every span the bundled recognizers flagged was genuine PII. |
 | Recognizer recall (synthetic EN+AR corpus) | 0.6667 | Real, documented recall gap on a 7-sentence synthetic corpus: the regex-based recognizers are tuned for Western (Latin-script, US-formatted) PII, so they miss the Arabic-script name and Arabic-Indic-digit phone number in the corpus. This is a finite free-text detection limitation, kept transparent and reported separately from schema-driven structured masking, which does not depend on pattern matching. See [Security Limitations](security-limitations.md#finite-free-text-detection) for the full breakdown — this is not a hidden defect, it is why free-text recognizers are defense-in-depth, not the primary control. |
-| Protected latency (p50 / p95 / p99, ms) | 0.1204 / 0.1515 / 0.1778 | **Elapsed wall-clock time** for `MaskSession.mask` + `unmask`, averaged over 200 iterations against **one** synthetic customer row on the stated hardware (see Environment above). This is a microbenchmark data point, not a general production latency guarantee — real latency depends on row count, policy shape, vault backend, and hardware. |
-| Unprotected baseline latency (p50 / p95 / p99, ms) | 0.0023 / 0.003 / 0.0053 | Cost of a plain `json.dumps`/`json.loads` round trip over the same single row, for comparison. |
-| Added overhead (p50 / p95 / p99, ms) | 0.1181 / 0.1485 / 0.1725 | Protected latency minus unprotected baseline latency, i.e. the overhead `dbcloak` itself added for one synthetic row across 200 iterations on this hardware — roughly ~0.1 ms/row at this fixture size, not a meaningful bottleneck for typical LLM round-trip latencies, but not a claim about larger batches or different hardware either. |
+| Protected latency (p50 / p95 / p99, ms) | 0.1198 / 0.148 / 0.1776 | **Elapsed wall-clock time** for `MaskSession.mask` + `unmask`, averaged over 200 iterations against **one** synthetic customer row on the stated hardware (see Environment above). This is a microbenchmark data point, not a general production latency guarantee — real latency depends on row count, policy shape, vault backend, and hardware. |
+| Unprotected baseline latency (p50 / p95 / p99, ms) | 0.0023 / 0.0026 / 0.0039 | Cost of a plain `json.dumps`/`json.loads` round trip over the same single row, for comparison. |
+| Added overhead (p50 / p95 / p99, ms) | 0.1175 / 0.1454 / 0.1737 | Protected latency minus unprotected baseline latency, i.e. the overhead `dbcloak` itself added for one synthetic row across 200 iterations on this hardware — roughly ~0.1 ms/row at this fixture size, not a meaningful bottleneck for typical LLM round-trip latencies, but not a claim about larger batches or different hardware either. |
 | Audit chain verification | `True` | `HashChainedAuditSink.verify_chain` confirmed the SHA-256 hash-linked JSONL audit log (mask + retrieval events across two sessions) was intact and untampered. |
 | Core runtime dependency count | 0 | Confirmed from `pyproject.toml`'s `dependencies = []` — `dbcloak` has zero required third-party runtime dependencies; `sqlglot`, Redis clients, etc. are opt-in extras. |
 
 ## `uv run pytest tests/security -q`
 
 ```
-............................................................             [100%]
-60 passed in 0.31s
+..............................................................           [100%]
+62 passed in 0.33s
 ```
 
 ## `uv run pytest -q` (full suite)
 
 ```
-662 passed in 6.35s
+666 passed in 8.12s
 ```
 
-Measured with `uv run pytest --cov=dbcloak --cov-report=term -q`: 662 tests pass at 94%
-statement coverage of `src/dbcloak/` (4,048 statements, 245 missed).
+Measured with `uv run pytest --cov=dbcloak --cov-report=term -q`: 666 tests pass at 94%
+statement coverage of `src/dbcloak/` (4,085 statements, 243 missed).
 
 ## T01–T48 test case map
 
@@ -155,9 +155,9 @@ goals and categories, mapped to a concrete test in `tests/security/`:
 | `tests/security/test_scope_and_restoration.py` | T12–T18, T36–T42, T46–T48 — restoration and scope: authorized local restoration, fabricated-token handling, cross-tenant/cross-session token rejection, metadata-based denial, mid-session role revocation, expired-token fail-closed, follow-up-session isolation, public-field passthrough, Unicode/empty/`None` safety, Arabic/English recognizer precision-recall bounds, same-value token consistency within a scope vs. distinct tokens across scopes, quasi-identifier visibility, contextual field policy, token-like source text neutralization, identical integer PKs isolated across tenants. |
 | `tests/security/test_tool_and_logging_boundaries.py` | T19–T29, T43–T45 — tools, logs, and retrieval boundaries: display-permission vs. external-tool-permission separation, minimum-field internal tool access, zero-outbound on unauthorized destination, exact nested tool-argument paths, malformed-argument fail-closed, leak-guard raw-echo/cross-field detection, streaming token-split and URL-exfiltration resistance, `RedactingFilter` log redaction, sanitized tool-error/exception `repr`, telemetry canary-stripping with metrics preserved, masking on every retry attempt, retriever-scope-before-LLM with SQL tenant predicate, unsupported/unmapped payload fail-closed, 200-row relation-consistency performance bound. |
 | `tests/security/test_resilience_and_concurrency.py` | T30–T35 — concurrency and failure paths: isolated contexts across threads/async tasks, no leaked context after async cancellation/timeout, fail-closed vault outage, failing callbacks denying both restore and send, token expiry mid-workflow, `clear_on_exit`/`forget()` invalidating mappings. |
-| `tests/security/test_review_regressions.py` | 10 additional captured-sink regressions added during a pre-release security review — not part of the T01–T48 numbering, but exercising the same captured-sink style (`FakeLLM`, `FakeTool`, log capture) against findings from that review. |
+| `tests/security/test_review_regressions.py` | 12 additional captured-sink regressions added during a pre-release security review — not part of the T01–T48 numbering, but exercising the same captured-sink style (`FakeLLM`, `FakeTool`, log capture) against findings from that review. |
 
 All 50 collected T01–T48 test functions (with `test_t18`/`test_t34` parametrized over vault
-`kind`) plus the 10 `test_review_regressions.py` cases bring `tests/security/` to 60 passing test
-executions; the full 662-test suite passes at 94% statement coverage (4,048 statements, 245
+`kind`) plus the 12 `test_review_regressions.py` cases bring `tests/security/` to 62 passing test
+executions; the full 666-test suite passes at 94% statement coverage (4,085 statements, 243
 missed).

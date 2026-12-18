@@ -56,12 +56,14 @@ enforce tenant isolation at the database/RLS layer too." `check_sql(params=..., 
 its actual runtime value, and tracks tenant qualification across multi-table statements,
 subqueries, and CTEs — but it still only validates SQL text and (optionally) its bound
 parameters; it does not execute the query or see the database's own access-control layer.
-Its placeholder scan is comment-aware (it skips line comments, `/* ... */` block comments
-including nested ones, and dollar-quoted strings, and leaves `::` casts and `@@` sysvars alone
-rather than misreading them as placeholders), but when a statement mixes more than one
-placeholder style (e.g. a `%(name)s` placeholder alongside a `?`) `check_sql` fails closed and
-rejects the query as ambiguous under `strict_tenant_binding=True` rather than guessing which
-style the caller's driver actually uses.
+Its placeholder scan is comment- and dialect-aware (it skips line comments, `/* ... */` block
+comments including nested ones, dollar-quoted strings, bracket-quoted identifiers on SQLite/T-SQL,
+`::` casts, `@@` sysvars, and MySQL/MariaDB `@var` session variables rather than misreading them
+as bind placeholders). Under `strict_tenant_binding=True` (or whenever `params` are supplied),
+`check_sql` fails closed on mixed placeholder styles, dialect-unsupported parameter styles,
+ambiguous bracket syntax when `dialect=None`, and any `CAST` or value-transforming expression
+wrapping the tenant comparison (since database casts can change comparison affinity or truncate
+values at execution time).
 `RetrievalGuard` similarly only filters and masks documents/items that have already been fetched
 into process memory — it does not, and cannot, prevent the underlying retrieval call (a database
 query, a vector-store lookup, a mailbox fetch) from running in the first place; that fetch-time
