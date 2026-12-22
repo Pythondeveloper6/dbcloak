@@ -6,7 +6,7 @@ import functools
 import inspect
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
@@ -382,8 +382,21 @@ class ToolRegistry:
         return self.get(name)._render(session, result)
 
 
+def _retyped(
+    wrapper: Callable[..., Any], signature: inspect.Signature, output: ToolOutput
+) -> Callable[..., Any]:
+    """Advertise what the wrapper returns, not what the tool returned before masking.
+
+    Frameworks build their output schema from this annotation.
+    """
+    returns: Any = str | None if output in ("json", "markdown") else Any
+    wrapper.__annotations__ = {**wrapper.__annotations__, "return": returns}
+    wrapper.__signature__ = signature.replace(return_annotation=returns)  # type: ignore[attr-defined]
+    return wrapper
+
+
 def cloak_tool(
-    session: MaskSession,
+    session: MaskSession | Callable[[], MaskSession],
     *,
     source: SourceKey | None = None,
     allow: Mapping[str, str] | None = None,
@@ -393,24 +406,23 @@ def cloak_tool(
     sanitize_errors: bool | None = None,
     error_code: str = "TOOL_ERROR",
     arg_policy: ToolArgPolicy | None = None,
-    context: ToolContext | None = None,
+    context: ToolContext | Callable[[], ToolContext] | None = None,
     recognizers: Sequence[Any] = (),
     scrub_patterns: Sequence[re.Pattern[str] | str] = (),
     strict: bool = False,
 ) -> ToolDecorator:
-    """Decorate a tool with guarded arguments, masked results, and safe errors."""
-    sanitizing = (
-        bool(getattr(session._masker, "strict", False))
-        if sanitize_errors is None
-        else sanitize_errors
-    )
+    """Decorate a tool with guarded arguments, masked results, and safe errors.
+
+    Pass a callable as ``session`` (and ``context``) when the tool is registered once but serves
+    many requests, as with MCP servers and agent frameworks: it is called on every tool call.
+    """
     spec = ToolSpec(
         source,
         allow or {},
         max_rows,
         output,
         can_unmask,
-        sanitizing,
+        bool(sanitize_errors),
         error_code,
         arg_policy,
         recognizers,
@@ -421,7 +433,21 @@ def cloak_tool(
     def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
         signature = inspect.signature(fn)
 
-        def restore(args: tuple[Any, ...], kwargs: dict[str, Any]) -> inspect.BoundArguments:
+        def start() -> tuple[MaskSession, ToolSpec]:
+            try:
+                current = session() if callable(session) else session
+            except Exception as exc:
+                # A provider may query a database, so its errors are as sensitive as the tool's.
+                safe_error(spec, exc, "session")
+                raise
+            if sanitize_errors is None and getattr(current._masker, "strict", False):
+                return current, replace(spec, sanitize_errors=True)
+            return current, spec
+
+        def restore(
+            session: MaskSession, args: tuple[Any, ...], kwargs: dict[str, Any]
+        ) -> inspect.BoundArguments:
+            tool_context = context() if callable(context) else context
             bound = signature.bind(*args, **kwargs)
             bound.apply_defaults()
             named = dict(bound.arguments)
@@ -430,9 +456,13 @@ def cloak_tool(
                 if param.kind is param.VAR_KEYWORD:
                     extra = named.pop(param.name)
             if spec.arg_policy is not None:
-                clean = guard_tool_args(session, named, policy=spec.arg_policy, context=context)
+                clean = guard_tool_args(
+                    session, named, policy=spec.arg_policy, context=tool_context
+                )
                 if extra:
-                    extra = guard_tool_args(session, extra, policy=spec.arg_policy, context=context)
+                    extra = guard_tool_args(
+                        session, extra, policy=spec.arg_policy, context=tool_context
+                    )
             else:
                 clean = session.unmask_args(named, allow=spec.allow, can_unmask=spec.can_unmask)
                 if extra:
@@ -445,11 +475,11 @@ def cloak_tool(
             bound.arguments.update(clean)
             return bound
 
-        def safe_error(exc: Exception, stage: str) -> None:
+        def safe_error(spec: ToolSpec, exc: Exception, stage: str) -> None:
             if (
                 not spec.sanitize_errors
                 or isinstance(exc, (UnauthorizedUnmaskError, PolicyError))
-                or (stage != "render" and isinstance(exc, DbCloakError))
+                or (stage not in ("render", "session") and isinstance(exc, DbCloakError))
             ):
                 raise exc
             sanitize_exception(exc, code=spec.error_code)
@@ -461,30 +491,32 @@ def cloak_tool(
 
             @functools.wraps(fn)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                current, active = start()
                 stage = "bind"
                 try:
-                    bound = restore(args, kwargs)
+                    bound = restore(current, args, kwargs)
                     stage = "execute"
                     result = await fn(*bound.args, **bound.kwargs)
                     stage = "render"
-                    return spec._render(session, result)
+                    return active._render(current, result)
                 except Exception as exc:
-                    safe_error(exc, stage)
+                    safe_error(active, exc, stage)
 
-            return async_wrapper
+            return _retyped(async_wrapper, signature, output)
 
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
+            current, active = start()
             stage = "bind"
             try:
-                bound = restore(args, kwargs)
+                bound = restore(current, args, kwargs)
                 stage = "execute"
                 result = fn(*bound.args, **bound.kwargs)
                 stage = "render"
-                return spec._render(session, result)
+                return active._render(current, result)
             except Exception as exc:
-                safe_error(exc, stage)
+                safe_error(active, exc, stage)
 
-        return wrapper
+        return _retyped(wrapper, signature, output)
 
     return decorate

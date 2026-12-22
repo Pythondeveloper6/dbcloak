@@ -22,6 +22,13 @@
 3. **History → Reader:** Permission-aware unmask-on-read (`can_unmask`) backed by durable encrypted vaults.
 4. **Security & CI:** Fail-closed `unmapped="error"` mode, `policy.validate()` schema-drift checks, and structured `AuditEvent` hooks.
 
+## v0.5.0 Highlights
+
+- Names in free text match Arabic spelling variants, and optionally first or last names on their own.
+- One `cloak_tool` registration serves every request in MCP servers, Pydantic AI and LangChain.
+- `dbcloak check` fails CI when a new database column has no policy rule.
+- Tokens the model writes without brackets can be restored.
+
 ## v0.4.0 Highlights
 
 - `Masker(strict=True)` hardens session defaults; destination- and purpose-bound tool guards control restoration at tool boundaries.

@@ -280,3 +280,59 @@ safe_payload = sanitize_telemetry({"user_id": 42, "password": "hunter2", "note":
 - `sanitize_exception` walks `__cause__`/`__context__` and returns a short redacted chain; pass `code=...` to collapse it to just `"[CODE] ExceptionType"` with no message text at all (what `cloak_tool` does by default).
 - `sanitize_telemetry` recursively copies a payload, redacting sensitive keys and any known values/patterns, without mutating the original.
 - `HashChainedAuditSink` appends SHA-256 hash-chained JSONL audit entries (each links to the previous entry's hash), so a tampered or deleted entry is detectable; verify a stored log with `HashChainedAuditSink.verify_chain(entries)`.
+
+## 5. MCP Servers and Agent Frameworks
+
+Frameworks register a tool once, but a `MaskSession` belongs to one request. Give `cloak_tool` a
+callable instead of a session and it is called on every tool call. The wrapped function keeps its
+parameters and docstring, and advertises the masked return type.
+
+```python
+from contextvars import ContextVar
+
+from dbcloak import MaskSession, cloak_tool
+
+current_session: ContextVar[MaskSession] = ContextVar("current_session")
+
+
+@cloak_tool(current_session.get, source="orders", allow={"email": "email"})
+def find_orders(email: str) -> list[dict]:
+    """Find the orders of a customer."""
+    return db.orders_for(email)
+```
+
+Set `current_session` where your request starts, then register the function as usual:
+
+=== "FastMCP"
+
+    ```python
+    mcp.tool(find_orders)
+    ```
+
+=== "Pydantic AI"
+
+    ```python
+    agent = Agent(model, tools=[find_orders])
+    ```
+
+=== "LangChain"
+
+    ```python
+    from langchain_core.tools import tool
+
+    agent = create_agent(model, tools=[tool(find_orders)])
+    ```
+
+In an MCP server there may be no request hook of your own. Build the session from the MCP session
+id instead, with the tenant taken from your authentication, never from a tool argument:
+
+```python
+def mcp_session() -> MaskSession:
+    ctx = get_context()  # fastmcp.server.dependencies.get_context
+    return masker.session(session_id=ctx.session_id, tenant_id=authenticated_tenant())
+```
+
+Pass a callable as `context=` too when you use `arg_policy`. Only tool arguments and results are
+covered: mask the user's prompt with `session.mask_text()` and restore the final answer with
+`session.unmask()` around the agent run. A runnable version is in
+`examples/08_agent_frameworks.py`.

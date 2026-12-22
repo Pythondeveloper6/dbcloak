@@ -2,6 +2,23 @@
 
 All notable changes to `dbcloak` are documented in this file.
 
+## [0.5.0] - 2026-12-22
+
+### Added
+- **Name matching:** `KnownValuesRecognizer` matches Arabic spelling variants (hamza forms, ta marbuta, alef maksura, vowel marks, tatweel). `known_values(..., parts=True)` also matches each word of a listed name, with its own token.
+- **Agent frameworks and MCP:** `cloak_tool` accepts a callable for `session` and `context`, so one registered tool serves many requests; it is now exported from `dbcloak`.
+- **`dbcloak check`:** command (also `python -m dbcloak`) that fails CI when live tables have columns the policy does not classify.
+- **Bracket-less token repair:** `repair_near_miss=True` restores a known token the model wrote without brackets.
+
+### Changed
+- A function wrapped by `cloak_tool` now advertises `Any` (or `str | None` for `json`/`markdown`) as its return type, so framework output schemas match the masked result.
+- `scrub_text(recognizers=...)` and `mask_text(recognizers=...)` accept a single recognizer.
+- With `repair_near_miss=True`, a bare token-shaped string that matches a token in the session is now restored; before, it was left as written.
+
+### Security
+- Masked data breaks up any bare string carrying the session's token code, so planted values cannot be restored by the new bracket-less repair.
+- With `sanitize_errors=True`, errors raised by a session provider are sanitized like tool errors.
+
 ## [0.4.0] - 2026-12-18
 
 ### Security

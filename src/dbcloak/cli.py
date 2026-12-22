@@ -23,7 +23,7 @@ def _load_policy(spec: str) -> Policy:
     try:
         policy = getattr(importlib.import_module(module_name), attribute)
     finally:
-        sys.path.pop(0)
+        sys.path.remove(os.getcwd())
     if not isinstance(policy, Policy):
         raise ValueError(f"{spec} is not a dbcloak Policy")
     return policy

@@ -33,6 +33,11 @@ Demonstrates `policy.check_sql(...)` blocking `SELECT *`, `SELECT ssn AS status`
 ## 7. v0.2 Production Features (`07_v02_production_features.py`)
 Showcases `AESGCMCipher` + `SQLAlchemyVault` + `vault_ddl()`, dictionary-seeded `known_values` + `locale_pack("uk")`, `session.mask_text()` for user prompts, `masker.register_tool` centralized tool loops, `block_urls=True`, `session.scan()`, `policy.report()` / `fingerprint()`, and `fidelity_check()`.
 
+## 8. Agent Frameworks: `examples/08_agent_frameworks.py`
+One tool registration with a session per request (FastMCP, Pydantic AI, LangChain), Arabic name
+matching with `known_values(..., parts=True)`, and restoring a token the model wrote without
+brackets.
+
 ## Privacy-Aware Customer Support Agent Challenge Demo & Evaluator
 
 The reproducible `examples/data_leakage_challenge/demo.py` and `evaluate.py` use synthetic customer data and local fakes; no API key or network call is needed. From the repository root, run:

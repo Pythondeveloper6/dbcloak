@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 from dbcloak import transforms
 from dbcloak.exceptions import (
@@ -50,6 +50,7 @@ from dbcloak.tools import (
     ToolContext,
     ToolRegistry,
     ToolSpec,
+    cloak_tool,
     guard_tool_args,
     guard_tool_result,
 )
@@ -119,6 +120,7 @@ __all__ = [
     "Vault",
     "VaultError",
     "__version__",
+    "cloak_tool",
     "fidelity_check",
     "guard_tool_args",
     "guard_tool_result",
