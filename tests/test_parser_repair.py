@@ -26,12 +26,15 @@ DAMAGED = [
     "&#91;&#91;user-abcd-1&#93;&#93;",
     "&#91;&#91;user-abcd-1]]",
     "&lbrack;&lbrack;user-abcd-1&rbrack;&rbrack;",
+    "user-abcd-1",
+    "`user-abcd-1`",
 ]
 
 
 @pytest.mark.parametrize("damaged", DAMAGED)
 def test_repairs_confirmed_tokens(damaged: str) -> None:
-    assert repair_near_miss_tokens(f"to {damaged}.", known) == (f"to {TOKEN}.", 1)
+    expected = damaged.replace("user-abcd-1", TOKEN) if damaged.startswith("`") else TOKEN
+    assert repair_near_miss_tokens(f"to {damaged}.", known) == (f"to {expected}.", 1)
 
 
 def test_mixed_case() -> None:
@@ -54,7 +57,9 @@ def test_unconfirmed_is_untouched(damaged: str) -> None:
         "[user-abcd-1](https://example.test)",
         "[ [user-abcd-1] ]",
         "[ [user-abcd-1]]",
-        "user-abcd-1",
+        "xuser-abcd-1",
+        "user-abcd-1x",
+        "user-abcd-1(",
         TOKEN,
     ],
 )
@@ -71,3 +76,9 @@ def test_planted_in_database_never_resolves(planted: str, monkeypatch) -> None:
     assert row["v"] == TOKEN
     [kept] = session.mask([{"note": f"see {planted} here"}], source="r").to_dicts()
     assert "secret-value" not in session.unmask(kept["note"], repair_near_miss=True)
+
+
+def test_ordinary_hyphenated_data_is_not_rewritten() -> None:
+    session = Masker(Policy({"r": {"note": t.keep()}})).session()
+    text = "model gpt-2024-1 and user-list-1"
+    assert session.mask([{"note": text}], source="r").to_dicts() == [{"note": text}]

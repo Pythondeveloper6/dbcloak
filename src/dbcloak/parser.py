@@ -34,6 +34,8 @@ NEAR_MISS_RE = re.compile(
     rf"|{_NOT_AFTER_OPEN}(?<!\[ )(?<!\[\t)(?<!\[  ){_OPEN}{_BODY}{_CLOSE}{_CLOSE}"
     # single brackets, but not Markdown link text
     rf"|{_NOT_AFTER_OPEN}{_OPEN}{_BODY}{_CLOSE}(?!{_WS}{_CLOSE})(?!\()"
+    # no brackets at all, standing alone: anything next to a bracket belongs to the shapes above
+    rf"|(?<![\w\[-]){_BODY}(?![\w\](-])(?!\\\])"
     r")",
     re.IGNORECASE | re.ASCII,
 )
@@ -56,7 +58,7 @@ def repair_near_miss_tokens(text: str, resolver: Resolver) -> tuple[str, int]:
     """Rewrite near-miss tokens to their exact form, only where ``resolver`` knows the token.
 
     Handles spaces inside the brackets, upper or mixed case, one missing bracket, single
-    brackets, and backslash- or HTML-escaped brackets.
+    brackets, backslash- or HTML-escaped brackets, and no brackets at all.
     Returns ``(repaired_text, repair_count)``. Values are not substituted.
     """
     count = 0
@@ -160,6 +162,11 @@ _PARTIAL_NEAR_MISS_RE = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 _OPENER_START_RE = re.compile(r"[\[\\&]")
+# A trailing word may still grow into a bracket-less token, or decide whether one stands alone.
+_WORD_TAIL_RE = re.compile(r"(?<![a-z0-9_-])[a-z0-9_-]{1,48}\Z", re.IGNORECASE | re.ASCII)
+_WORD_PAIR_RE = re.compile(r"[a-z0-9_-]{2}", re.IGNORECASE | re.ASCII)
+_BEFORE_CLOSE_RE = re.compile(r"[0-9](?=\]|\\|\()")
+_GLUE_RE = re.compile(r"[a-z0-9_\[-]\Z", re.IGNORECASE | re.ASCII)
 # Cutting right after an opener would hide it from the lookbehinds in NEAR_MISS_RE.
 _AFTER_OPEN_RE = re.compile(r"(?:\[|&#91;|&lbrack;)[ \t]{0,2}\Z", re.IGNORECASE)
 # Cutting here would hide a following closing bracket from the single-bracket lookahead.
@@ -174,7 +181,8 @@ def _near_miss_hold(text: str) -> int:
     for match in _OPENER_START_RE.finditer(text, max(0, len(text) - MAX_NEAR_MISS_HOLD)):
         if _PARTIAL_NEAR_MISS_RE.fullmatch(text, match.start()):
             return match.start()
-    return len(text)
+    word = _WORD_TAIL_RE.search(text, max(0, len(text) - MAX_TOKEN_LENGTH))
+    return word.start() if word else len(text)
 
 
 def _raw_targets(text: str) -> list[tuple[int, float]]:
@@ -210,6 +218,8 @@ class _AdvancedStreamParser:
         self._repair = repair_resolver
         self._pending = ""
         self._line_start = True
+        # The last emitted character would stop a bracket-less token from standing alone.
+        self._glued = False
         # None: normal. 0: inside an overlong URL. >0: paren depth of an overlong link target.
         self._depth: int | None = None
 
@@ -218,8 +228,11 @@ class _AdvancedStreamParser:
         if not segment:
             return ""
         line_start, self._line_start = self._line_start, segment.endswith("\n")
+        glued, self._glued = self._glued, bool(_GLUE_RE.search(segment))
         if self._repair is not None:
-            segment, _ = repair_near_miss_tokens(segment, self._repair)
+            # "_" stands in for the character already emitted, so lookbehinds still see it.
+            pad = "_" if glued else ""
+            segment = repair_near_miss_tokens(pad + segment, self._repair)[0][len(pad) :]
         if self._blocker is None:
             return parse_text(segment, self._resolver)
         if blocked:
@@ -243,6 +256,8 @@ class _AdvancedStreamParser:
         targets = _raw_targets(text) if self._blocker is not None else []
         for i in range(limit, 0, -1):
             if any(a < i < b for a, b in matches) or any(a < i < b for a, b in targets):
+                continue
+            if _WORD_PAIR_RE.fullmatch(text[i - 1 : i + 1]) or _BEFORE_CLOSE_RE.match(text, i - 1):
                 continue
             if _AFTER_OPEN_RE.search(text, max(0, i - 10), i):
                 continue

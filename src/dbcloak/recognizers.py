@@ -74,6 +74,11 @@ class Recognizer(Protocol):
         ...
 
 
+def as_recognizers(value: Recognizer | Sequence[Recognizer]) -> Sequence[Recognizer]:
+    """Accept one recognizer wherever a sequence of them is expected."""
+    return (value,) if isinstance(value, Recognizer) else value
+
+
 def merge_spans(spans: Sequence[Span]) -> list[Span]:
     """Keep the longest overlapping spans, breaking ties by earliest start."""
     starts: list[int] = []

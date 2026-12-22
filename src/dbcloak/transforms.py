@@ -13,6 +13,7 @@ from dbcloak.recognizers import (
     KnownValuesRecognizer,
     Recognizer,
     RegexRecognizer,
+    as_recognizers,
     known_values,
     locale_pack,
 )
@@ -132,7 +133,7 @@ def scrub_text(
     patterns: Mapping[str, str | re.Pattern[str]] | None = None,
     *,
     namespace_prefix: str = "pii",
-    recognizers: Sequence[Recognizer] = (),
+    recognizers: Recognizer | Sequence[Recognizer] = (),
 ) -> ScrubTextTransform:
     """Send free text with regex and recognizer matches replaced by reversible tokens.
 
@@ -146,4 +147,4 @@ def scrub_text(
         if regex.match(""):
             raise PolicyError(f"scrub_text pattern {name!r} matches the empty string")
         compiled.append((namespace, regex))
-    return ScrubTextTransform(tuple(compiled), tuple(recognizers))
+    return ScrubTextTransform(tuple(compiled), tuple(as_recognizers(recognizers)))

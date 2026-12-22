@@ -44,7 +44,7 @@ from dbcloak.parser import (
     url_spans,
 )
 from dbcloak.policy import source_name
-from dbcloak.recognizers import Recognizer, Span, merge_spans
+from dbcloak.recognizers import Recognizer, Span, as_recognizers, merge_spans
 from dbcloak.transforms import (
     DropTransform,
     KeepTransform,
@@ -79,26 +79,34 @@ def _bounded(text: str) -> str:
     return f"{left}{re.escape(text)}{right}"
 
 
-def _neutralize(text: str) -> str:
+def _neutralize(text: str, nonce: str | None = None) -> str:
     # Token-shaped text coming from the database must never resolve when the model echoes it.
     # Near-misses too, or unmask(repair_near_miss=True) would resolve them.
     text = TOKEN_RE.sub(r"[ [\1-\2-\3] ]", text)
-    return NEAR_MISS_RE.sub(lambda m: f"[ [{near_miss_body(m)}] ]", text)
+    # Bracket-less matches are skipped here: "gpt-2024-1" is ordinary data.
+    text = NEAR_MISS_RE.sub(
+        lambda m: f"[ [{near_miss_body(m)}] ]" if m[0][0] in "[\\&" else m[0], text
+    )
+    if nonce is None:
+        return text
+    # A bracket-less token is only real if it carries this session's nonce, so ordinary
+    # hyphenated data is left alone.
+    return re.sub(rf"-({nonce})-(?=[1-9])", r"- \1-", text, flags=re.IGNORECASE)
 
 
-def _clean(value: Any, depth: int = 0) -> Any:
+def _clean(value: Any, nonce: str | None, depth: int = 0) -> Any:
     """Copy a kept value, neutralizing token-shaped text in its strings and keys."""
     if depth > _MAX_DEPTH:
         raise ExtractionError("value is nested too deeply to mask safely")
     if isinstance(value, str):
-        return _neutralize(value)
+        return _neutralize(value, nonce)
     if isinstance(value, Mapping):
         return {
-            _neutralize(k) if isinstance(k, str) else k: _clean(v, depth + 1)
+            _neutralize(k, nonce) if isinstance(k, str) else k: _clean(v, nonce, depth + 1)
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [_clean(v, depth + 1) for v in value]
+        return [_clean(v, nonce, depth + 1) for v in value]
     return value
 
 
@@ -449,7 +457,7 @@ class MaskSession:
             if value is None:
                 out[key] = None
             elif isinstance(rule, KeepTransform):
-                out[key] = _clean(value)
+                out[key] = _clean(value, self._nonce)
             elif isinstance(rule, TokenTransform):
                 out[key] = self._tokenize(
                     value, rule.namespace, rule.leak_guard, source, where, subjects
@@ -620,14 +628,14 @@ class MaskSession:
             return None
         if isinstance(value, Mapping):
             return {
-                (_neutralize(k) if isinstance(k, str) else k): self._scrub(
+                (_neutralize(k, self._nonce) if isinstance(k, str) else k): self._scrub(
                     v, rule, source, where, subjects, depth + 1
                 )
                 for k, v in value.items()
             }
         if isinstance(value, (list, tuple)):
             return [self._scrub(v, rule, source, where, subjects, depth + 1) for v in value]
-        text = _neutralize(str(value))
+        text = _neutralize(str(value), self._nonce)
         for namespace, pattern in rule.patterns:
 
             def replace(match: re.Match[str], namespace: str = namespace) -> str:
@@ -692,15 +700,16 @@ class MaskSession:
         self,
         text: str,
         *,
-        recognizers: Sequence[Recognizer] = (),
+        recognizers: Recognizer | Sequence[Recognizer] = (),
         use_session_values: bool = True,
         source: str = "<prompt>",
     ) -> str:
         """Mask a free-text prompt (such as a user message) using recognizers and session values."""
+        recognizers = as_recognizers(recognizers)
         start = time.monotonic()
         self._ensure_nonce()
         subjects = _MaskSubjects()
-        out = _neutralize(text)
+        out = _neutralize(text, self._nonce)
         if recognizers:
             out = self._apply_recognizers(out, recognizers, source, "text", subjects)
         hits = 0
@@ -911,9 +920,10 @@ class MaskSession:
         """Restore tokens in ``text``.
 
         ``repair_near_miss`` restores known tokens with spaces inside the brackets, upper or
-        mixed case, one missing bracket, single brackets, backslash-escaped brackets, or
-        HTML-escaped brackets. ``block_urls`` denies tokens inside URLs and Markdown link or image
-        targets, so a rendered answer cannot send values to another host.
+        mixed case, one missing bracket, single brackets, backslash-escaped brackets,
+        HTML-escaped brackets, or no brackets at all. ``block_urls`` denies tokens inside URLs
+        and Markdown link or image targets, so a rendered answer cannot send values to another
+        host.
         """
         return self.unmask_many(
             (text,),

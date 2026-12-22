@@ -54,10 +54,10 @@ rendered = s.unmask_many(
 |--------|--------------|
 | `block_urls=True` | Tokens inside URLs and Markdown link or image targets are not restored, so a rendered answer cannot send values to another host. |
 | `unresolved="placeholder"` | A token the model invented, or one that was purged, renders as `[UNRESOLVED]` and not as raw token syntax. |
-| `repair_near_miss=True` | A known token that the model slightly damaged (spaces, case, escaped brackets) is still restored. |
+| `repair_near_miss=True` | A known token that the model slightly damaged (spaces, case, escaped or missing brackets) is still restored. |
 
 !!! warning "Single-bracket repair is a tradeoff"
-    Repair also accepts `[person-ab12-1]`, with single brackets. It only fires for a token that exists in the current session, but text that happens to quote such a string (a log excerpt, documentation about tokens) will be restored to the real value. Leave repair off where replies may legitimately contain that shape.
+    Repair also accepts `[person-ab12-1]`, with single brackets, and a bare `person-ab12-1`. It only fires for a token that exists in the current session, but text that happens to quote such a string (a log excerpt, documentation about tokens) will be restored to the real value. Leave repair off where replies may legitimately contain that shape.
 
 `block_urls` is lexical. Keep your renderer's own link and image allowlist.
 
