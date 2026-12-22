@@ -106,4 +106,16 @@ def test_model_keeps_tokens():
     assert report.fidelity_rate >= 0.95, report
 ```
 
+Without a test suite, run the schema check as its own CI step. It needs the `sqlalchemy` extra and
+the database driver, and reads the URL from the environment:
+
+```bash
+export DATABASE_URL=postgresql+psycopg://...   # or --url-env OTHER_NAME
+dbcloak check myapp.privacy:policy customers=public.customers orders=orders
+```
+
+It exits `0` when in sync, `1` when a column has no rule, and `2` when it could not run. It imports
+your policy module, so run it only on code you trust. For `column_map` or encrypted columns, call
+`policy.validate_database()` yourself.
+
 Use synthetic `sample_rows`. Re-run the fidelity check whenever you change the model, the system prompt or the output format.
