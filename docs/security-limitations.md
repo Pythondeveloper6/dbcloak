@@ -37,6 +37,11 @@ defense-in-depth on top of structured-field masking (which is schema-driven and 
 on pattern matching), not as a standalone PII filter, and add locale-specific recognizers for any
 language or format your corpus actually contains.
 
+`KnownValuesRecognizer` folds Arabic spelling variants and can match single words of a listed name
+(`parts=True`), but it does not transliterate between scripts or match nicknames or typos. The
+`leak_guard` that replaces column values repeated in other fields is still exact: give the
+recognizer your names if notes may spell them differently.
+
 ## Pre-transmission only
 
 `dbcloak` operates on data before it leaves your process boundary. It cannot recall, revoke, or

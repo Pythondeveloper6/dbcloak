@@ -49,3 +49,21 @@ with masker.session() as s:
     reply = call_any_llm(prompt)
     print(s.unmask(reply))
 ```
+
+## Names in free text
+
+Pass the names you already know to a recognizer, so they are tokenized inside notes and prompts:
+
+```python
+from dbcloak import known_values, transforms as t
+
+names = known_values(["Alex Smith", "أحمد إبراهيم"], parts=True)
+notes_rule = t.scrub_text(recognizers=names)
+```
+
+- **Arabic spelling variants** match each other: hamza forms (`أ إ آ ا`), `ة`/`ه`, `ى`/`ي`, vowel
+  marks and tatweel. A match is restored with the spelling in your list.
+- **`parts=True`** also matches each word of a name on its own (`Alex`, `أحمد`). Each word gets
+  its own token. It is off by default because a name that is also an ordinary word will be masked
+  wherever it appears.
+- Listed names that differ only by these variants share one token.

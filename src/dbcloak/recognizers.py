@@ -26,6 +26,22 @@ _NAMESPACE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _REGEX_CASE_EQUIVALENTS = str.maketrans("İıΐΰﬅ", "iiΐΰﬆ")
 
 
+# Arabic letters that are routinely written for one another, and marks that are routinely omitted:
+# vowel signs, tatweel and invisible direction/joiner characters.
+_LETTER_VARIANTS = str.maketrans("أإآٱىةؤئیک", "اااايهوييك")
+_MARKS = re.compile("[ؐ-ًؚ-ٰٟۖ-ۭـ​-‏]+")
+
+
+def _fold(text: str) -> tuple[str, list[int] | None]:
+    """Fold spelling variants; also return each folded character's index in ``text`` if it moved."""
+    if text.isascii():
+        return text, None
+    if not _MARKS.search(text):
+        return text.translate(_LETTER_VARIANTS), None
+    positions = [i for i, char in enumerate(text) if not _MARKS.match(char)]
+    return "".join(text[i] for i in positions).translate(_LETTER_VARIANTS), positions
+
+
 def _validate_namespace(namespace: str) -> None:
     if not _NAMESPACE.fullmatch(namespace):
         raise ValueError(f"invalid namespace {namespace!r}: must match ^[a-z][a-z0-9_]{{0,31}}$")
@@ -136,7 +152,11 @@ class RegexRecognizer:
 
 
 class KnownValuesRecognizer:
-    """Find literal values delimited by the edges of the text or non-word characters."""
+    """Find literal values delimited by the edges of the text or non-word characters.
+
+    Arabic spelling variants (hamza forms, ta marbuta, alef maksura, vowel marks, tatweel) match
+    each other. ``parts=True`` also matches each word of a value on its own, with its own token.
+    """
 
     def __init__(
         self,
@@ -148,8 +168,10 @@ class KnownValuesRecognizer:
         aliases: Mapping[str, str] | None = None,
         ttl: float | None = None,
         name: str | None = None,
+        parts: bool = False,
     ) -> None:
         _validate_namespace(namespace)
+        self._parts = parts
         self._namespace = namespace
         self._min_length = min_length
         self._flags = 0 if case_sensitive else re.IGNORECASE
@@ -163,7 +185,8 @@ class KnownValuesRecognizer:
         self._loaded_at = 0.0
 
     def describe(self) -> dict[str, Any]:
-        return {"kind": "known_values", "namespace": self._namespace, "name": self._name}
+        described = {"kind": "known_values", "namespace": self._namespace, "name": self._name}
+        return {**described, "parts": True} if self._parts else described
 
     def _key(self, text: str) -> str:
         if not self._flags or text.isascii():
@@ -175,11 +198,15 @@ class KnownValuesRecognizer:
         )
 
     def _refresh(self) -> None:
-        values = self._loader() if self._loader is not None else self._values
+        values = tuple(self._loader() if self._loader is not None else self._values)
+        # After the full values, so a whole value wins over a word of another one.
+        words = [word for value in values for word in value.split()] if self._parts else []
         canonical: dict[str, str] = {}
         terms: list[str] = []
-        for term, value in chain(self._aliases.items(), ((value, value) for value in values)):
-            if term and (len(term) >= self._min_length or term in self._aliases):
+        entries = ((value, value) for value in chain(values, words))
+        for raw, value in chain(self._aliases.items(), entries):
+            term = _fold(raw)[0]
+            if term and (len(term) >= self._min_length or raw in self._aliases):
                 key = self._key(term)
                 if key not in canonical:
                     canonical[key] = value
@@ -209,8 +236,17 @@ class KnownValuesRecognizer:
             pattern, canonical = self._compiled
         if pattern is None:
             return []
-        spans = [(m.start(1), m.end(1), self._namespace) for m in pattern.finditer(text)]
-        return [(s, e, ns, canonical[self._key(text[s:e])]) for s, e, ns in merge_spans(spans)]
+        folded, positions = _fold(text)
+        spans = [(m.start(1), m.end(1), self._namespace) for m in pattern.finditer(folded)]
+        found = []
+        for start, end, namespace in merge_spans(spans):
+            value = canonical[self._key(folded[start:end])]
+            if positions is not None:
+                start, end = positions[start], positions[end - 1] + 1
+                if marks := _MARKS.match(text, end):
+                    end = marks.end()  # marks on the last letter belong to the match
+            found.append((start, end, namespace, value))
+        return found
 
     def find(self, text: str) -> list[Span]:
         return [(s, e, ns) for s, e, ns, _ in self.find_canonical(text)]
@@ -225,6 +261,7 @@ def known_values(
     aliases: Mapping[str, str] | None = None,
     ttl: float | None = None,
     name: str | None = None,
+    parts: bool = False,
 ) -> KnownValuesRecognizer:
     """Build a recognizer from literal values or a lazy loader."""
     return KnownValuesRecognizer(
@@ -235,6 +272,7 @@ def known_values(
         aliases=aliases,
         ttl=ttl,
         name=name,
+        parts=parts,
     )
 
 
